@@ -9,9 +9,9 @@
 ### 一、3 个常驻核心底座（安装后默认启用）
 | 插件 | 仓库来源 | 核心能力 |
 | :--- | :--- | :--- |
-| **`codex-gemini-forge`** (`v1.5.0`) | [2wm4/codex-gemini-forge](https://github.com/2wm4/codex-gemini-forge) | **7 个正交核心 Skill**：AAA 3D 资产/绑定/动作（Blender 5.1+ MCP/UE5）、3D 图形/着色器/布料物理、**全域数理化生现实多物理仿真 V&V**、**AI 自主算法/ML 架构创新与 HPC 消融**、全栈 Web & 桌面端工程、游戏框架/剧情/玩法开发、多文件重构与并行子代理纪律 |
-| **`doc-sniffer-guard`** (`v1.8.0`) | [2wm4/doc-sniffer-guard](https://github.com/2wm4/doc-sniffer-guard) | **双通道防过时守卫**：Fast Web Sniff（arXiv/HF/GitHub/SOTA 范式快查）+ Full Engineering Sniff（本地 Monorepo/SDK/注册表探测 + 10 源云端查新 + 14 份 0-token 按需领域参考包） |
-| **`quota-guard`** (`v1.2.1`) | 本仓库 `plugins/quota-guard` | **零 Token 预警与防死循环硬熔断 Hook**：`.db >= 20 MB`/429 静默 UI 预警卡、同文件连改 `>= 4` 次 / 重型 DCC/引擎冷启 `>= 5` 次 / CUA 连续盲点 `>= 8` 次软熔断，附带本机配额体检脚本 `audit-quota.ps1` |
+| **`codex-gemini-forge`** (`v1.5.1`) | [2wm4/codex-gemini-forge](https://github.com/2wm4/codex-gemini-forge) | **7 个正交核心 Skill**：AAA 3D 资产/绑定/动作（Blender 5.1+ MCP/UE5）、3D 图形/着色器/布料物理、**全域数理化生现实多物理仿真 V&V**、**AI 自主算法/ML 架构创新与 HPC 消融**、全栈 Web & 桌面端工程、游戏框架/剧情/玩法开发、多文件重构与并行子代理纪律 |
+| **`doc-sniffer-guard`** (`v1.8.1`) | [2wm4/doc-sniffer-guard](https://github.com/2wm4/doc-sniffer-guard) | **双通道防过时守卫**：Fast Web Sniff（arXiv/HF/GitHub/SOTA 范式快查）+ Full Engineering Sniff（本地 Monorepo/SDK/注册表探测 + 10 源云端查新 + 14 份 0-token 按需领域参考包） |
+| **`quota-guard`** (`v1.2.2`) | 本仓库 `plugins/quota-guard` | **零 Token 预警与防死循环硬熔断 Hook**：`.db >= 20 MB`/429 静默 UI 预警卡、同文件连改 `>= 4` 次 / 重型 DCC/引擎冷启 `>= 5` 次 / CUA 连续盲点 `>= 8` 次软熔断，附带本机配额体检脚本 `audit-quota.ps1` |
 
 ### 二、4 个按需开关垂直扩展插件（默认 `disabled: true`，0 常驻 Token）
 需要时在 Antigravity 的 **Customizations → Plugins** 页面一键启用，用完一键关闭：

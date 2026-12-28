@@ -1,16 +1,25 @@
 #!/usr/bin/env node
 /**
- * quota-check.js (quota-guard v1.2.0)
+ * quota-check.js (quota-guard v1.2.2)
  *
  * Antigravity PreInvocation + PostToolUse deterministic local hook (zero external deps, ~15ms):
  *   1. PreInvocation (invocationNum === 0):
  *      - Active conversation .db >= 20 MB -> UI-only warning card (0 model tokens).
  *      - Recent HTTP 429 in language_server.log (last 15 min) -> UI-only warning card (0 model tokens).
  *   2. PostToolUse (edit_file | write_file | run_command):
- *      - Tracks consecutive edits per file path and heavy external DCC/engine cold launches.
+ *      - Tracks numeric-stripped edit region fingerprints per file (separates true constant-tweaking
+ *        loops from legitimate multi-region progressive bug fixes).
+ *      - Tracks external DCC/engine cold launches + normalized error fingerprints (separates
+ *        repeated identical failures from multi-stage forward progress).
+ *      - Tracks consecutive desktop CUA GUI actions.
  *   3. PreInvocation (invocationNum >= 1):
- *      - Soft Circuit Breaker: injects ONE concise systemMessage when the same file is edited >= 4 times
- *        in a streak or the same external DCC/engine binary is cold-launched >= 5 times in one turn.
+ *      - Strong Circuit Breaker:
+ *          * Same numeric-stripped code region edited >= 3 times (constant-tweaking loop)
+ *          * Same external DCC/engine error fingerprint repeated >= 3 times (or opaque retries >= 5)
+ *          * Desktop CUA GUI actions >= 8 in one turn
+ *      - Gentle Checkpoint (non-alarmist):
+ *          * Distinct progressive regions on one file >= 6 edits
+ *          * Distinct progressive error stages on one external DCC/engine >= 8 launches
  *
  * Strictly emits valid camelCase protojson matching Antigravity PreInvocationHookResult / PostToolUse contract.
  */
@@ -20,8 +29,11 @@ const os = require('os');
 const path = require('path');
 
 const DB_WARN_MB = Number(process.env.QUOTA_GUARD_DB_WARN_MB || 20);
-const FILE_LOOP_THRESHOLD = Number(process.env.QUOTA_GUARD_FILE_LOOP || 4);
-const DCC_LOOP_THRESHOLD = Number(process.env.QUOTA_GUARD_DCC_LOOP || 5);
+const SAME_REGION_LOOP_THRESHOLD = Number(process.env.QUOTA_GUARD_SAME_REGION_LOOP || 3);
+const PROGRESSIVE_FILE_THRESHOLD = Number(process.env.QUOTA_GUARD_FILE_LOOP || 6);
+const DCC_SAME_ERR_THRESHOLD = Number(process.env.QUOTA_GUARD_DCC_SAME_ERR || 3);
+const DCC_OPAQUE_LOOP_THRESHOLD = Number(process.env.QUOTA_GUARD_DCC_LOOP || 5);
+const DCC_PROGRESSIVE_THRESHOLD = Number(process.env.QUOTA_GUARD_DCC_PROGRESSIVE || 8);
 const CUA_LOOP_THRESHOLD = Number(process.env.QUOTA_GUARD_CUA_LOOP || 8);
 const UI_ALERT_COOLDOWN_MS = 30 * 60 * 1000; // 30 minutes
 const RECENT_429_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
@@ -29,6 +41,94 @@ const LOG_TAIL_BYTES = 64 * 1024;
 
 const HEAVY_DCC_RE = /\b(blender(?:\.exe)?|UnrealEditor(?:-Cmd)?(?:\.exe)?|UE4Editor(?:-Cmd)?(?:\.exe)?|DAZStudio\d*(?:\.exe)?|3dsmax(?:batch)?(?:\.exe)?|maya(?:batch)?(?:\.exe)?|hython(?:\.exe)?|houdini(?:\.exe)?|godot(?:_console)?(?:\.exe)?|Unity(?:\.exe)?|foamRun|simpleFoam|interFoam)\b/i;
 const CUA_ACT_RE = /\b(win_cua_tool\.py\s+(?:click|double_click|right_click|type|hotkey|drag)|pyautogui\.(?:click|moveTo|write|hotkey)|SendInput)\b/i;
+
+function fnv1aHex(str) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h.toString(16).padStart(8, '0');
+}
+
+function normalizeCodeRegion(text) {
+  // Strip numeric literals & collapse whitespace so tweaking constants on the same block yields the SAME signature
+  return String(text || '')
+    .replace(/0x[0-9a-fA-F]+/g, '#')
+    .replace(/-?\b\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\b/g, '#')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 1200);
+}
+
+function extractEditRegionSig(name, args) {
+  if (name === 'write_file') {
+    const content = String(args.Content || args.content || '');
+    return content ? `w:${fnv1aHex(normalizeCodeRegion(content.slice(0, 600)))}` : 'w:empty';
+  }
+  const parts = [];
+  if (typeof args.Target === 'string' && args.Target.trim()) {
+    parts.push(normalizeCodeRegion(args.Target));
+  } else if (Array.isArray(args.Edits)) {
+    for (const e of args.Edits) {
+      if (e && typeof e.Target === 'string' && e.Target.trim()) {
+        parts.push(normalizeCodeRegion(e.Target));
+      }
+    }
+  }
+  if (parts.length === 0) return 'e:unknown';
+  return `e:${fnv1aHex(parts.sort().join('||'))}`;
+}
+
+function extractCommandErrorFingerprint(payload) {
+  const candidates = [
+    payload.toolResponse,
+    payload.result,
+    payload.output,
+    payload.error,
+    payload.toolCall && payload.toolCall.output,
+  ];
+  let blob = '';
+  for (const c of candidates) {
+    if (!c) continue;
+    if (typeof c === 'string') blob += '\n' + c;
+    else if (typeof c === 'object') {
+      try {
+        blob += '\n' + JSON.stringify(c);
+      } catch {
+        // ignore
+      }
+    }
+  }
+  if (!blob.trim()) return null;
+  const tail = blob.slice(-8192);
+
+  // Check if command clearly exited 0 with no fatal/error pattern
+  const errPatterns = [
+    /(?:TypeError|AttributeError|SyntaxError|RuntimeError|ValueError|KeyError|IndexError|NameError|ImportError|RecursionError|AssertionError|ZeroDivisionError):[^\r\n]{0,160}/i,
+    /maximum recursion depth exceeded[^\r\n]{0,120}/i,
+    /Failed to compile Material[^\r\n]{0,160}/i,
+    /Fatal error[^\r\n]{0,160}/i,
+    /LogPython:\s*Error:[^\r\n]{0,160}/i,
+    /ERROR:[^\r\n]{0,160}/,
+  ];
+  for (const re of errPatterns) {
+    const m = tail.match(re);
+    if (m) {
+      const cleaned = m[0]
+        .replace(/0x[0-9a-fA-F]+/g, '#')
+        .replace(/\bline\s+\d+\b/gi, 'line #')
+        .replace(/\d{2}:\d{2}:\d{2}(?:\.\d+)?/g, 'TS')
+        .replace(/\s+/g, ' ')
+        .trim();
+      return `err:${fnv1aHex(cleaned)}`;
+    }
+  }
+  if (/Command exited with code 0\b|"exitCode":\s*0\b/i.test(tail)) {
+    return 'ok:0';
+  }
+  return null;
+}
 
 function safeStat(p) {
   try {
@@ -67,9 +167,13 @@ function loadState(statePath) {
     lastEditedFile: '',
     consecutiveFileCount: 0,
     turnFileCounts: {},
+    turnFileRegions: {}, // { normPath: { sig: count } }
     turnDccCounts: {},
+    turnDccErrors: {}, // { binKey: { fp: count } }
+    turnDccDistinctErrors: {}, // { binKey: [fp1, fp2...] }
     turnCuaCount: 0,
     turnAlerted: {},
+    displayNames: {},
   };
 }
 
@@ -116,7 +220,6 @@ function countRecent429InLog() {
   for (const logPath of candidates) {
     const st = safeStat(logPath);
     if (!st || !st.isFile() || st.size === 0) continue;
-    // Fast skip if log wasn't modified in the last 15 min
     if (nowMs - st.mtimeMs > RECENT_429_WINDOW_MS + 60000) continue;
     try {
       const readLen = Math.min(st.size, LOG_TAIL_BYTES);
@@ -135,7 +238,6 @@ function countRecent429InLog() {
             recentCount++;
           }
         } else {
-          // If line lacks standard glog timestamp but file mtime is fresh, count conservatively
           recentCount++;
         }
       }
@@ -163,6 +265,12 @@ function handlePostToolUse(payload, state, statePath) {
       }
       state.turnFileCounts = state.turnFileCounts || {};
       state.turnFileCounts[norm] = (state.turnFileCounts[norm] || 0) + 1;
+
+      state.turnFileRegions = state.turnFileRegions || {};
+      state.turnFileRegions[norm] = state.turnFileRegions[norm] || {};
+      const sig = extractEditRegionSig(name, args);
+      state.turnFileRegions[norm][sig] = (state.turnFileRegions[norm][sig] || 0) + 1;
+
       state.displayNames = state.displayNames || {};
       state.displayNames[norm] = path.basename(rawPath);
     }
@@ -173,6 +281,24 @@ function handlePostToolUse(payload, state, statePath) {
       const binKey = m[1].toLowerCase().replace(/\.exe$/i, '');
       state.turnDccCounts = state.turnDccCounts || {};
       state.turnDccCounts[binKey] = (state.turnDccCounts[binKey] || 0) + 1;
+
+      const errFp = extractCommandErrorFingerprint(payload);
+      if (errFp && errFp.startsWith('err:')) {
+        state.turnDccErrors = state.turnDccErrors || {};
+        state.turnDccErrors[binKey] = state.turnDccErrors[binKey] || {};
+        state.turnDccErrors[binKey][errFp] = (state.turnDccErrors[binKey][errFp] || 0) + 1;
+
+        state.turnDccDistinctErrors = state.turnDccDistinctErrors || {};
+        const arr = state.turnDccDistinctErrors[binKey] || [];
+        if (!arr.includes(errFp)) arr.push(errFp);
+        state.turnDccDistinctErrors[binKey] = arr;
+      } else if (errFp === 'ok:0') {
+        // Explicit clean exit counts as distinct stage progress
+        state.turnDccDistinctErrors = state.turnDccDistinctErrors || {};
+        const arr = state.turnDccDistinctErrors[binKey] || [];
+        arr.push(`ok:${state.turnDccCounts[binKey]}`);
+        state.turnDccDistinctErrors[binKey] = arr;
+      }
     }
     if (CUA_ACT_RE.test(cmd)) {
       state.turnCuaCount = (state.turnCuaCount || 0) + 1;
@@ -190,14 +316,19 @@ function handlePreInvocation(payload, state, statePath) {
 
   state.lastUiAlertMs = state.lastUiAlertMs || {};
   state.turnFileCounts = state.turnFileCounts || {};
+  state.turnFileRegions = state.turnFileRegions || {};
   state.turnDccCounts = state.turnDccCounts || {};
+  state.turnDccErrors = state.turnDccErrors || {};
+  state.turnDccDistinctErrors = state.turnDccDistinctErrors || {};
   state.turnAlerted = state.turnAlerted || {};
   state.displayNames = state.displayNames || {};
 
   if (invNum === 0) {
-    // New user turn: reset per-turn counters; preserve consecutiveFileCount if recent (< 2h) to catch cross-turn loops!
     state.turnFileCounts = {};
+    state.turnFileRegions = {};
     state.turnDccCounts = {};
+    state.turnDccErrors = {};
+    state.turnDccDistinctErrors = {};
     state.turnCuaCount = 0;
     state.turnAlerted = {};
     if (nowMs - (state.lastUpdatedMs || 0) > 2 * 60 * 60 * 1000) {
@@ -240,33 +371,70 @@ function handlePreInvocation(payload, state, statePath) {
       }
     }
   } else {
-    // Mid-turn soft circuit breaker (fires ONCE per threshold bucket; never spams or hard-blocks!)
+    // A. File Edit Circuit Breaker (Region-Aware: separates constant-tweaking loops from progressive multi-region fixes)
     for (const [normPath, turnCount] of Object.entries(state.turnFileCounts)) {
-      const streak = state.lastEditedFile === normPath ? Math.max(turnCount, state.consecutiveFileCount || 0) : turnCount;
-      const prevNotified = state.turnAlerted[`file:${normPath}`] || 0;
-      if (streak >= FILE_LOOP_THRESHOLD && streak >= prevNotified + FILE_LOOP_THRESHOLD) {
-        state.turnAlerted[`file:${normPath}`] = streak;
-        const fname = state.displayNames[normPath] || path.basename(normPath);
+      const fname = state.displayNames[normPath] || path.basename(normPath);
+      const regionMap = state.turnFileRegions[normPath] || {};
+      const maxSameRegion = Math.max(0, ...Object.values(regionMap));
+
+      // Tier 1 (STRONG): Same numeric-stripped code region edited >= 3 times -> genuine constant-tweaking loop!
+      const prevRegionNotified = state.turnAlerted[`file_region:${normPath}`] || 0;
+      if (maxSameRegion >= SAME_REGION_LOOP_THRESHOLD && maxSameRegion >= prevRegionNotified + SAME_REGION_LOOP_THRESHOLD) {
+        state.turnAlerted[`file_region:${normPath}`] = maxSameRegion;
         injectSteps.push({
           systemMessage: {
-            systemMessage: `[quota-guard Circuit Breaker] '${fname}' has been edited ${streak} times consecutively without settling. STOP tweaking local constants: state the first-order algorithmic/geometric root cause first, then switch engineering paradigm or escalate if the current approach is structurally blocked.`,
+            systemMessage: `[quota-guard Circuit Breaker] The same code block in '${fname}' has been edited ${maxSameRegion} times consecutively (numeric-stripped match). STOP tweaking local constants: derive the first-order root cause mathematically/structurally and switch paradigm or escalate.`,
+          },
+        });
+        continue;
+      }
+
+      // Tier 2 (GENTLE CHECKPOINT): Progressive distinct-region edits >= 6 -> mild batching/progress check
+      const prevProgNotified = state.turnAlerted[`file_prog:${normPath}`] || 0;
+      if (turnCount >= PROGRESSIVE_FILE_THRESHOLD && turnCount >= prevProgNotified + PROGRESSIVE_FILE_THRESHOLD) {
+        state.turnAlerted[`file_prog:${normPath}`] = turnCount;
+        const distinctRegions = Object.keys(regionMap).length;
+        injectSteps.push({
+          systemMessage: {
+            systemMessage: `[quota-guard Checkpoint] '${fname}' has received ${turnCount} edits across ${distinctRegions} distinct regions this turn. If each edit resolved a distinct verified error, batch remaining fixes into one cohesive edit pass; if stuck on one defect, stop and change approach.`,
           },
         });
       }
     }
 
+    // B. External DCC/Engine Launch Circuit Breaker (Error-Fingerprint Aware)
     for (const [binKey, dccCount] of Object.entries(state.turnDccCounts)) {
-      const prevNotified = state.turnAlerted[`dcc:${binKey}`] || 0;
-      if (dccCount >= DCC_LOOP_THRESHOLD && dccCount >= prevNotified + DCC_LOOP_THRESHOLD) {
-        state.turnAlerted[`dcc:${binKey}`] = dccCount;
+      const errMap = state.turnDccErrors[binKey] || {};
+      const maxSameErr = Math.max(0, ...Object.values(errMap));
+      const distinctStages = (state.turnDccDistinctErrors[binKey] || []).length;
+
+      // Tier 1 (STRONG): Identical error fingerprint repeated >= 3 times
+      const prevSameErr = state.turnAlerted[`dcc_same_err:${binKey}`] || 0;
+      if (maxSameErr >= DCC_SAME_ERR_THRESHOLD && maxSameErr >= prevSameErr + DCC_SAME_ERR_THRESHOLD) {
+        state.turnAlerted[`dcc_same_err:${binKey}`] = maxSameErr;
         injectSteps.push({
           systemMessage: {
-            systemMessage: `[quota-guard Circuit Breaker] External software '${binKey}' has been cold-launched ${dccCount} times in this turn. STOP blind retry loops: inspect exact error/visual outputs, switch to incremental/live MCP verification or a different paradigm, or report the blocker.`,
+            systemMessage: `[quota-guard Circuit Breaker] External software '${binKey}' hit the SAME error ${maxSameErr} times in this turn. STOP blind retries: diagnose the exact API/engine root cause or switch paradigm.`,
           },
         });
+        continue;
+      }
+
+      // Tier 2: Progressive distinct stages (>= 2 distinct observed outcomes/errors) -> raise checkpoint threshold to 8;
+      // Opaque launches (no distinguishable progress info) -> keep strong breaker at 5.
+      const isProgressing = distinctStages >= 2 && maxSameErr < DCC_SAME_ERR_THRESHOLD;
+      const threshold = isProgressing ? DCC_PROGRESSIVE_THRESHOLD : DCC_OPAQUE_LOOP_THRESHOLD;
+      const prevDcc = state.turnAlerted[`dcc:${binKey}`] || 0;
+      if (dccCount >= threshold && dccCount >= prevDcc + threshold) {
+        state.turnAlerted[`dcc:${binKey}`] = dccCount;
+        const msg = isProgressing
+          ? `[quota-guard Checkpoint] '${binKey}' has been launched ${dccCount} times across ${distinctStages} distinct stages this turn. Prefer consolidating remaining stages or switching to incremental/live MCP verification to save wall-clock time.`
+          : `[quota-guard Circuit Breaker] External software '${binKey}' has been cold-launched ${dccCount} times in this turn without distinguishable stage progress. STOP blind retry loops: inspect exact error/visual outputs or switch paradigm.`;
+        injectSteps.push({ systemMessage: { systemMessage: msg } });
       }
     }
 
+    // C. Desktop CUA GUI Action Loop Breaker
     const cuaCount = state.turnCuaCount || 0;
     const prevCua = state.turnAlerted['cua:actions'] || 0;
     if (cuaCount >= CUA_LOOP_THRESHOLD && cuaCount >= prevCua + CUA_LOOP_THRESHOLD) {

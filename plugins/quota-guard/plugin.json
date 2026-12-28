@@ -1,7 +1,7 @@
 {
   "name": "quota-guard",
   "displayName": "Quota & Tool-Safety Hygiene Guard",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "description": "Ultra-slim tool-call hygiene rules, zero-token critical quota & edit-loop circuit-breaker hooks, and single-profile telemetry/bloat audit skill for Antigravity.",
   "suggestedPrompts": [
     "Audit my current Antigravity account for large .db sessions, heavy plugins, and 429/sir_flash_lite spikes",

@@ -45,7 +45,9 @@ For concrete examples, see [command-hygiene.md](./references/command-hygiene.md)
 
 The bundled `PreInvocation` + `PostToolUse` hook (`hooks/quota-check.js`) stays completely silent (`{}`) during normal usage and activates only on concrete critical thresholds:
 - **Zero-token UI warning cards** (`metadata.user_markdown`, `systemMessage: ""`, 30-min cooldown) when the active conversation `.db` reaches **>= 20 MB** or `language_server.log` recorded an **HTTP 429 / ResourceExhausted** within the last 15 minutes.
-- **One-time soft circuit-breaker `systemMessage`** when the same file is edited **>= 4 times consecutively** or the same heavy external DCC/engine binary (`blender`, `UnrealEditor`, `DAZStudio`, `3dsmax`, `maya`, `houdini`) is cold-launched **>= 5 times** in one turn—interrupting blind parameter-tweaking loops without hard-blocking valid work.
+- **Region & Error-Aware Circuit Breaker `systemMessage`** (separates real loops from legitimate forward fixes):
+  - **Strong Breaker**: Same numeric-stripped code block edited **>= 3 times** (constant-tweaking loop), same external DCC/engine error repeated **>= 3 times** (or opaque cold launches **>= 5 times**), or desktop CUA GUI actions **>= 8 times** in one turn.
+  - **Gentle Checkpoint**: Progressive edits across distinct regions of one file (**>= 6 times**) or distinct error/stage launches of one engine (**>= 8 times**) emit a mild batching checkpoint instead of a false-positive hard stop.
 
 ---
 
