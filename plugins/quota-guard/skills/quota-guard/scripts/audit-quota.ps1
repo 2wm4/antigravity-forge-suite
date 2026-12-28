@@ -9,7 +9,7 @@ Strictly inspects the current user profile by default (avoiding cross-account ac
 - sir_flash_lite & severe_internal_risks_agy invocation counts, percentages, char totals, and SKIPPED counts
 - agy_tool_safety allow/triggered breakdown and top quoted trigger reasons
 - Top 5-minute request burst windows and strict HTTP 429 / 503 API errors
-- Oversized conversation .db files (highlighting >= DbWarnMB, default 20 MB)
+- Oversized conversation .db files (highlighting >= DbWarnMB, default 10 MB)
 - Enabled plugins, loose skills, always-on rules byte weight, and MCP server count
 - Duplicate quota-guard installation check across user & optional workspace paths
 #>
@@ -19,7 +19,7 @@ param(
     [string[]]$ProfileRoots = @(),
     [string]$WorkspacePath = "",
     [int]$TopBursts = 5,
-    [int]$DbWarnMB = 20
+    [int]$DbWarnMB = 10
 )
 
 $ErrorActionPreference = 'Continue'

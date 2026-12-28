@@ -1,23 +1,23 @@
 #!/usr/bin/env node
 /**
- * quota-check.js (quota-guard v1.2.2)
+ * quota-check.js (quota-guard v1.3.0)
  *
  * Antigravity PreInvocation + PostToolUse deterministic local hook (zero external deps, ~15ms):
- *   1. PreInvocation (invocationNum === 0):
- *      - Active conversation .db >= 20 MB -> UI-only warning card (0 model tokens).
- *      - Recent HTTP 429 in language_server.log (last 15 min) -> UI-only warning card (0 model tokens).
- *   2. PostToolUse (edit_file | write_file | run_command):
- *      - Tracks numeric-stripped edit region fingerprints per file (separates true constant-tweaking
- *        loops from legitimate multi-region progressive bug fixes).
- *      - Tracks external DCC/engine cold launches + normalized error fingerprints (separates
- *        repeated identical failures from multi-stage forward progress).
- *      - Tracks consecutive desktop CUA GUI actions.
- *   3. PreInvocation (invocationNum >= 1):
- *      - Strong Circuit Breaker:
+ *   1. PreInvocation (invocationNum === 0) — Zero-Token UI Warning Cards (metadata.user_markdown, 30-min cooldown):
+ *      - Active conversation .db >= 10 MB (default tightened from 20 MB).
+ *      - Recent HTTP 429 in language_server.log (last 15 min).
+ *      - Session high-res image read_file count >= 6 (encourages medium + 2x2 contact sheets during iteration).
+ *      - Session cumulative tool calls >= 60 (warns about O(T^2) replay & recommends fresh thread at next milestone).
+ *   2. PostToolUse (edit_file | write_file | run_command | read_file | call_mcp_tool):
+ *      - Tracks numeric-stripped edit region fingerprints per file.
+ *      - Tracks external DCC/engine cold launches + normalized error fingerprints.
+ *      - Tracks desktop CUA GUI actions, high-res image reads, and cumulative session tool steps.
+ *   3. PreInvocation (invocationNum >= 1) — Region & Error-Aware Soft Circuit Breakers:
+ *      - Strong Breaker:
  *          * Same numeric-stripped code region edited >= 3 times (constant-tweaking loop)
  *          * Same external DCC/engine error fingerprint repeated >= 3 times (or opaque retries >= 5)
  *          * Desktop CUA GUI actions >= 8 in one turn
- *      - Gentle Checkpoint (non-alarmist):
+ *      - Gentle Checkpoint:
  *          * Distinct progressive regions on one file >= 6 edits
  *          * Distinct progressive error stages on one external DCC/engine >= 8 launches
  *
@@ -28,7 +28,9 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
-const DB_WARN_MB = Number(process.env.QUOTA_GUARD_DB_WARN_MB || 20);
+const DB_WARN_MB = Number(process.env.QUOTA_GUARD_DB_WARN_MB || 10);
+const HIGH_IMG_WARN = Number(process.env.QUOTA_GUARD_HIGH_IMG_WARN || 6);
+const STEP_WARN = Number(process.env.QUOTA_GUARD_STEP_WARN || 60);
 const SAME_REGION_LOOP_THRESHOLD = Number(process.env.QUOTA_GUARD_SAME_REGION_LOOP || 3);
 const PROGRESSIVE_FILE_THRESHOLD = Number(process.env.QUOTA_GUARD_FILE_LOOP || 6);
 const DCC_SAME_ERR_THRESHOLD = Number(process.env.QUOTA_GUARD_DCC_SAME_ERR || 3);
@@ -41,6 +43,7 @@ const LOG_TAIL_BYTES = 64 * 1024;
 
 const HEAVY_DCC_RE = /\b(blender(?:\.exe)?|UnrealEditor(?:-Cmd)?(?:\.exe)?|UE4Editor(?:-Cmd)?(?:\.exe)?|DAZStudio\d*(?:\.exe)?|3dsmax(?:batch)?(?:\.exe)?|maya(?:batch)?(?:\.exe)?|hython(?:\.exe)?|houdini(?:\.exe)?|godot(?:_console)?(?:\.exe)?|Unity(?:\.exe)?|foamRun|simpleFoam|interFoam)\b/i;
 const CUA_ACT_RE = /\b(win_cua_tool\.py\s+(?:click|double_click|right_click|type|hotkey|drag)|pyautogui\.(?:click|moveTo|write|hotkey)|SendInput)\b/i;
+const IMG_EXT_RE = /\.(?:png|jpe?g|webp|heic|heif)$/i;
 
 function fnv1aHex(str) {
   let h = 0x811c9dc5;
@@ -52,7 +55,6 @@ function fnv1aHex(str) {
 }
 
 function normalizeCodeRegion(text) {
-  // Strip numeric literals & collapse whitespace so tweaking constants on the same block yields the SAME signature
   return String(text || '')
     .replace(/0x[0-9a-fA-F]+/g, '#')
     .replace(/-?\b\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\b/g, '#')
@@ -103,7 +105,6 @@ function extractCommandErrorFingerprint(payload) {
   if (!blob.trim()) return null;
   const tail = blob.slice(-8192);
 
-  // Check if command clearly exited 0 with no fatal/error pattern
   const errPatterns = [
     /(?:TypeError|AttributeError|SyntaxError|RuntimeError|ValueError|KeyError|IndexError|NameError|ImportError|RecursionError|AssertionError|ZeroDivisionError):[^\r\n]{0,160}/i,
     /maximum recursion depth exceeded[^\r\n]{0,120}/i,
@@ -166,11 +167,14 @@ function loadState(statePath) {
     lastUiAlertMs: {},
     lastEditedFile: '',
     consecutiveFileCount: 0,
+    sessionToolCount: 0,
+    sessionHighImgCount: 0,
+    sessionTotalImgCount: 0,
     turnFileCounts: {},
-    turnFileRegions: {}, // { normPath: { sig: count } }
+    turnFileRegions: {},
     turnDccCounts: {},
-    turnDccErrors: {}, // { binKey: { fp: count } }
-    turnDccDistinctErrors: {}, // { binKey: [fp1, fp2...] }
+    turnDccErrors: {},
+    turnDccDistinctErrors: {},
     turnCuaCount: 0,
     turnAlerted: {},
     displayNames: {},
@@ -253,7 +257,19 @@ function handlePostToolUse(payload, state, statePath) {
   const name = String(tc.name || '').toLowerCase();
   const args = (tc.args && typeof tc.args === 'object') ? tc.args : {};
 
-  if (name === 'edit_file' || name === 'write_file') {
+  state.sessionToolCount = (state.sessionToolCount || 0) + 1;
+
+  if (name === 'read_file') {
+    const rawPath = String(args.Path || args.path || '');
+    if (IMG_EXT_RE.test(rawPath)) {
+      state.sessionTotalImgCount = (state.sessionTotalImgCount || 0) + 1;
+      const imgOpts = args.ImageOptions || args.imageOptions || {};
+      const res = String(imgOpts.MediaResolution || imgOpts.mediaResolution || 'high').toLowerCase();
+      if (res === 'high') {
+        state.sessionHighImgCount = (state.sessionHighImgCount || 0) + 1;
+      }
+    }
+  } else if (name === 'edit_file' || name === 'write_file') {
     const rawPath = args.Path || args.path || args.TargetFile || '';
     if (rawPath && typeof rawPath === 'string') {
       const norm = path.normalize(rawPath).toLowerCase();
@@ -293,7 +309,6 @@ function handlePostToolUse(payload, state, statePath) {
         if (!arr.includes(errFp)) arr.push(errFp);
         state.turnDccDistinctErrors[binKey] = arr;
       } else if (errFp === 'ok:0') {
-        // Explicit clean exit counts as distinct stage progress
         state.turnDccDistinctErrors = state.turnDccDistinctErrors || {};
         const arr = state.turnDccDistinctErrors[binKey] || [];
         arr.push(`ok:${state.turnDccCounts[binKey]}`);
@@ -336,7 +351,7 @@ function handlePreInvocation(payload, state, statePath) {
       state.consecutiveFileCount = 0;
     }
 
-    // 1. Zero-token UI warning if active .db >= DB_WARN_MB
+    // 1. Zero-token UI warning if active .db >= DB_WARN_MB (default 10 MB)
     const dbMB = findConversationDbSizeMB(payload.conversationId);
     const dbBucket = dbMB >= DB_WARN_MB ? Math.floor(dbMB / 10) * 10 : 0;
     if (dbMB >= DB_WARN_MB) {
@@ -347,7 +362,7 @@ function handlePreInvocation(payload, state, statePath) {
           systemMessage: {
             systemMessage: '',
             metadata: {
-              user_markdown: `> **Quota Guard**: Active conversation \`.db\` is **${dbMB.toFixed(1)} MB** (threshold: ${DB_WARN_MB} MB). Consider running \`/compact\` or starting a fresh thread to prevent heavy context replay.`,
+              user_markdown: `> **Quota Guard**: Active conversation \`.db\` is **${dbMB.toFixed(1)} MB** (threshold: ${DB_WARN_MB} MB). Consider running \`/compact\` or opening a fresh thread at the next milestone (and avoid mid-thread model switching) to preserve Prompt Cache.`,
             },
           },
         });
@@ -364,20 +379,55 @@ function handlePreInvocation(payload, state, statePath) {
           systemMessage: {
             systemMessage: '',
             metadata: {
-              user_markdown: `> **Quota Guard**: Detected **${recent429} HTTP 429** rate-limit event(s) in \`language_server.log\` within the last 15 minutes. Prefer batched edits and lean single-purpose tool calls.`,
+              user_markdown: `> **Quota Guard**: Detected **${recent429} HTTP 429** rate-limit event(s) in \`language_server.log\` within the last 15 minutes. Prefer batched scripts and lean single-purpose tool calls.`,
+            },
+          },
+        });
+      }
+    }
+
+    // 3. Zero-token UI warning if session accumulated >= HIGH_IMG_WARN high-res image reads
+    const highImgs = state.sessionHighImgCount || 0;
+    if (highImgs >= HIGH_IMG_WARN) {
+      const imgBucket = Math.floor(highImgs / HIGH_IMG_WARN) * HIGH_IMG_WARN;
+      const lastImgAlert = state.lastUiAlertMs[`img_${imgBucket}`] || 0;
+      if (nowMs - lastImgAlert > UI_ALERT_COOLDOWN_MS) {
+        state.lastUiAlertMs[`img_${imgBucket}`] = nowMs;
+        injectSteps.push({
+          systemMessage: {
+            systemMessage: '',
+            metadata: {
+              user_markdown: `> **Quota Guard**: This session has loaded **${highImgs} high-resolution images** (${state.sessionTotalImgCount || highImgs} total). Use \`MediaResolution: "medium"\` + \`2x2\` contact sheets during iteration and reserve \`"high"\` for P2 material parity & final sign-off.`,
+            },
+          },
+        });
+      }
+    }
+
+    // 4. Zero-token UI warning if session reached >= STEP_WARN cumulative tool calls (O(T^2) replay guard)
+    const steps = state.sessionToolCount || 0;
+    if (steps >= STEP_WARN) {
+      const stepBucket = Math.floor(steps / STEP_WARN) * STEP_WARN;
+      const lastStepAlert = state.lastUiAlertMs[`steps_${stepBucket}`] || 0;
+      if (nowMs - lastStepAlert > UI_ALERT_COOLDOWN_MS) {
+        state.lastUiAlertMs[`steps_${stepBucket}`] = nowMs;
+        injectSteps.push({
+          systemMessage: {
+            systemMessage: '',
+            metadata: {
+              user_markdown: `> **Quota Guard**: This session has accumulated **${steps} tool calls**. Long serial loops amplify $O(T^2)$ replay and uncached thinking tokens—prefer consolidated scripts returning concise JSON summaries and start a fresh thread for the next milestone.`,
             },
           },
         });
       }
     }
   } else {
-    // A. File Edit Circuit Breaker (Region-Aware: separates constant-tweaking loops from progressive multi-region fixes)
+    // A. File Edit Circuit Breaker (Region-Aware)
     for (const [normPath, turnCount] of Object.entries(state.turnFileCounts)) {
       const fname = state.displayNames[normPath] || path.basename(normPath);
       const regionMap = state.turnFileRegions[normPath] || {};
       const maxSameRegion = Math.max(0, ...Object.values(regionMap));
 
-      // Tier 1 (STRONG): Same numeric-stripped code region edited >= 3 times -> genuine constant-tweaking loop!
       const prevRegionNotified = state.turnAlerted[`file_region:${normPath}`] || 0;
       if (maxSameRegion >= SAME_REGION_LOOP_THRESHOLD && maxSameRegion >= prevRegionNotified + SAME_REGION_LOOP_THRESHOLD) {
         state.turnAlerted[`file_region:${normPath}`] = maxSameRegion;
@@ -389,7 +439,6 @@ function handlePreInvocation(payload, state, statePath) {
         continue;
       }
 
-      // Tier 2 (GENTLE CHECKPOINT): Progressive distinct-region edits >= 6 -> mild batching/progress check
       const prevProgNotified = state.turnAlerted[`file_prog:${normPath}`] || 0;
       if (turnCount >= PROGRESSIVE_FILE_THRESHOLD && turnCount >= prevProgNotified + PROGRESSIVE_FILE_THRESHOLD) {
         state.turnAlerted[`file_prog:${normPath}`] = turnCount;
@@ -408,7 +457,6 @@ function handlePreInvocation(payload, state, statePath) {
       const maxSameErr = Math.max(0, ...Object.values(errMap));
       const distinctStages = (state.turnDccDistinctErrors[binKey] || []).length;
 
-      // Tier 1 (STRONG): Identical error fingerprint repeated >= 3 times
       const prevSameErr = state.turnAlerted[`dcc_same_err:${binKey}`] || 0;
       if (maxSameErr >= DCC_SAME_ERR_THRESHOLD && maxSameErr >= prevSameErr + DCC_SAME_ERR_THRESHOLD) {
         state.turnAlerted[`dcc_same_err:${binKey}`] = maxSameErr;
@@ -420,8 +468,6 @@ function handlePreInvocation(payload, state, statePath) {
         continue;
       }
 
-      // Tier 2: Progressive distinct stages (>= 2 distinct observed outcomes/errors) -> raise checkpoint threshold to 8;
-      // Opaque launches (no distinguishable progress info) -> keep strong breaker at 5.
       const isProgressing = distinctStages >= 2 && maxSameErr < DCC_SAME_ERR_THRESHOLD;
       const threshold = isProgressing ? DCC_PROGRESSIVE_THRESHOLD : DCC_OPAQUE_LOOP_THRESHOLD;
       const prevDcc = state.turnAlerted[`dcc:${binKey}`] || 0;
