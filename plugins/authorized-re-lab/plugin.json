@@ -1,0 +1,15 @@
+{
+  "name": "authorized-re-lab",
+  "displayName": "Authorized Reverse Engineering & Format Lab",
+  "version": "1.0.0",
+  "disabled": true,
+  "description": "Authorized, open-source, and creator-permitted reverse engineering & format interoperability lab covering 3D character/rig/animation binary formats, software structure & custom protocols, and Web/WebGL frontend architecture, bundled with a zero-dependency binary structure probe CLI.",
+  "author": {
+    "name": "2wm4"
+  },
+  "suggestedPrompts": [
+    "Analyze this creator-permitted 3D character/animation binary file structure and build a clean Blender/Python importer",
+    "Recover the binary serialization schema and struct layout of this open-source save file or local protocol",
+    "Inspect this authorized WebGL application's frontend state flow and API contract cleanly"
+  ]
+}

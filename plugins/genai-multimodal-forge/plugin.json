@@ -1,0 +1,15 @@
+{
+  "name": "genai-multimodal-forge",
+  "displayName": "GenAI Multimodal, LLM+Diffusion & Agent Forge",
+  "version": "1.0.0",
+  "disabled": true,
+  "description": "Vertical GenAI plugin with two complementary skills: (1) deep LLM + Diffusion/Flow-Matching visual generation, ComfyUI API/node engineering, and VLM critic-inpaint closed loops; and (2) production LLM Agent, Hybrid RAG, and evaluation harness engineering.",
+  "author": {
+    "name": "2wm4"
+  },
+  "suggestedPrompts": [
+    "Design an LLM-planned, ComfyUI-executed, VLM-critiqued closed-loop image generation pipeline with regional layout control",
+    "Architect a custom MLLM-to-Diffusion conditioning or LoRA/ControlNet workflow with objective evaluation metrics",
+    "Build a grounded Hybrid RAG + tool-calling LLM agent with an automated golden evaluation suite"
+  ]
+}

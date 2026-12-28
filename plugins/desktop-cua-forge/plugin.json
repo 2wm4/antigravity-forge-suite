@@ -1,0 +1,15 @@
+{
+  "name": "desktop-cua-forge",
+  "displayName": "Desktop CUA & OS Automation Forge",
+  "version": "1.0.0",
+  "disabled": true,
+  "description": "Dual-track OS-level Computer Use Agent (CUA) plugin: (1) full-desktop CUA system architecture & grounding protocol (UIA + Vision SoM + HITL safety + rollback), and (2) ready-to-use DPI-aware Windows desktop inspection and gated input CLI tool.",
+  "author": {
+    "name": "2wm4"
+  },
+  "suggestedPrompts": [
+    "Design a full-desktop OS-level CUA life assistant combining UIA accessibility trees, VLM Set-of-Mark grounding, and HITL safety gates",
+    "Inspect currently open Windows desktop apps and UIA elements before automating a local desktop workflow",
+    "Build a deterministic verification and rollback harness for a Windows desktop automation task"
+  ]
+}

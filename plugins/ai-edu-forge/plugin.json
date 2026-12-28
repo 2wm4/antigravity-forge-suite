@@ -1,0 +1,15 @@
+{
+  "name": "ai-edu-forge",
+  "displayName": "AI Education, Diagnosis & Curriculum Forge",
+  "version": "1.0.0",
+  "disabled": true,
+  "description": "Dual-track AI Education plugin (default-tuned for China K12 new-curriculum standards & Gaokao/Zhongkao while supporting university/certification exams): (1) teaching practice—live syllabus sniffing, student mastery diagnosis, programmatically verified adaptive problem sets, and exam-aligned lesson prep; and (2) EdTech system engineering (BKT/IRT/DKT, curriculum RAG, anti-hallucination grading).",
+  "author": {
+    "name": "2wm4"
+  },
+  "suggestedPrompts": [
+    "Diagnose this student's test paper by knowledge points and error types, then generate a programmatically verified adaptive practice set",
+    "Sniff the latest China MOE curriculum & textbook edition for this grade/subject, analyze high-frequency exam trends, and prepare a 45-minute lesson plan",
+    "Architect an AI adaptive learning system with BKT/IRT knowledge tracing, versioned syllabus RAG, and SymPy-verified STEM grading"
+  ]
+}

@@ -1,0 +1,23 @@
+{
+  "quota-and-loop-guard": {
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "node ./hooks/quota-check.js",
+        "timeout": 5
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "edit_file|write_file|run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./hooks/quota-check.js",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}
