@@ -1,6 +1,6 @@
-# Antigravity Forge Suite (`antigravity-forge-suite` v2.1.0)
+# Antigravity Forge Suite (`antigravity-forge-suite` v2.2.0)
 
-面向 **Google Antigravity（Gemini Neon / Carbon & Gemini Helium / Hydrogen）** 的团队级全领域工程增强插件套件：采用 **「3 个常驻精炼底座 + 4 个按需开关垂直插件」** 分层架构，兼顾全域深度与极低常驻 Token 消耗（仅 ~2.1k tokens/turn）。
+面向 **Google Antigravity（Gemini Neon / Carbon & Gemini Helium / Hydrogen）** 的团队级全领域工程增强插件套件：采用 **「3 个常驻精炼底座 + 4 个按需开关垂直插件」** 分层架构，兼顾全域深度与极低常驻 Token 消耗（仅 ~2.2k tokens/turn）。
 
 ---
 
@@ -9,8 +9,8 @@
 ### 一、3 个常驻核心底座（安装后默认启用）
 | 插件 | 仓库来源 | 核心能力 |
 | :--- | :--- | :--- |
-| **`codex-gemini-forge`** (`v2.1.0`) | [2wm4/codex-gemini-forge](https://github.com/2wm4/codex-gemini-forge) | **7 个正交模块化核心 Skill + 4 套零依赖预检/统计/V&V CLI**：全尺度 3A 3D/2D/NPR（核心 7 册 + 万物专科 4 册 + L0/L1 双层 `visual_asset_preflight.py`）、3D 图形/着色器/布料物理、全域多物理耦合与反问题/UQ 仿真（6 册 + 6 引擎 `vv_audit.py`）、T1–T3 AI/RLVR/Flow-GRPO/HPC 架构实验室（5 册 + FDR/Pareto `ablation_stats.py`）、多语言全栈/C++ FFI/三态存储/五大桌面 IPC 与 OWASP 2025（5 册 + 55ms `fullstack-preflight.mjs`）、游戏开发、多文件重构 |
-| **`doc-sniffer-guard`** (`v1.9.0`) | [2wm4/doc-sniffer-guard](https://github.com/2wm4/doc-sniffer-guard) | **双通道防过时守卫**：Fast Web Sniff（arXiv/HF/GitHub/SOTA 范式快查）+ Full Engineering Sniff（本地 Monorepo/SDK/注册表探测 + 10 源云端查新 + 14 份 0-token 按需领域参考包，全量同步至 2026-12 实证基线：UE 5.7/5.8、Blender 5.2 LTS/5.3、DOLFINx 0.12、OpenMM 8.6、Cantera 3.2、MuJoCo 4.2、Warp 1.20、FA4/GSPO/OWASP 2025） |
+| **`codex-gemini-forge`** (`v2.2.0`) | [2wm4/codex-gemini-forge](https://github.com/2wm4/codex-gemini-forge) | **7 个正交模块化核心 Skill + 5 套零依赖验证/审计 CLI + `forge3d_kit` 角色管线工具包**：全尺度 3A 3D/2D/NPR（反图元假人 Base-Mesh/Image-to-3D 门禁 + `forge3d_kit` 蓝图/拓扑包裹/曲线发/布料缝合/NPR LookDev + L0/L1 `visual_asset_preflight.py`）、3D 图形/DX12-Vulkan-UE5 RDG-VSM-Lumen-TSR/离线 EXR-AOV（含 `render_pipeline_audit.py`）、全域多物理耦合与 V&V（6 册 + `vv_audit.py`）、T1–T3 AI/RLVR/HPC 架构实验室（5 册 + `ablation_stats.py`）、多语言全栈/C++ FFI/桌面 IPC/OWASP 2025（5 册 + `fullstack-preflight.mjs`）、游戏开发、多文件重构 |
+| **`doc-sniffer-guard`** (`v1.9.1`) | [2wm4/doc-sniffer-guard](https://github.com/2wm4/doc-sniffer-guard) | **双通道防过时守卫**：Fast Web Sniff（arXiv/HF/GitHub/SOTA 范式快查）+ Full Engineering Sniff（本地 Monorepo/SDK/3D 资产注册表与生成式 3D 后端探测 + 10 源云端查新 + 14 份 0-token 按需领域参考包，全量同步至 2026-12 实证基线） |
 | **`quota-guard`** (`v1.3.0`) | 本仓库 `plugins/quota-guard` | **零 Token 预警与防死循环硬熔断 Hook**：`.db >= 10 MB`/429 静默 UI 预警卡、同文件连改 `>= 4` 次 / 重型 DCC/引擎冷启 `>= 5` 次 / CUA 连续盲点 `>= 8` 次软熔断，附带本机配额体检脚本 `audit-quota.ps1` |
 
 ### 二、4 个按需开关垂直扩展插件（默认 `disabled: true`，0 常驻 Token）
