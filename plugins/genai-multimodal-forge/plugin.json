@@ -1,7 +1,7 @@
 {
   "name": "genai-multimodal-forge",
   "displayName": "GenAI Multimodal, LLM+Diffusion & Agent Forge",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "disabled": true,
   "description": "Vertical GenAI plugin with two complementary skills: (1) deep LLM + Diffusion/Flow-Matching visual generation, ComfyUI API/node engineering, and VLM critic-inpaint closed loops; and (2) production LLM Agent, Hybrid RAG, and evaluation harness engineering.",
   "author": {

@@ -5,24 +5,21 @@ description: Engineering and research protocol for deeply integrating LLMs/VLMs 
 
 # LLM + Diffusion / Flow-Matching Visual Studio Protocol
 
-Go beyond naive prompt rewriting: combine LLM reasoning/spatial planning with Diffusion/Flow-Matching precision and closed-loop VLM verification.
+Go beyond naive prompt rewriting: pair MLLM spatial/semantic planning with versioned ComfyUI/Diffusers pipelines, explicit geometric conditioning, and closed-loop VLM critic + targeted repair.
 
-## 1. Ground the Stack First
-- Run `doc-sniffer` (`references/dcc-and-comfyui.md` & `references/ml-research-and-genai.md`) to check installed PyTorch/CUDA/Diffusers/ComfyUI (`comfy_api`) versions and current SOTA unified/hybrid multimodal architectures (`sniff.js` on `arxiv`/`hf`).
+## 1. Ground the Stack & Boundaries First
+- Run `doc-sniffer` (`references/dcc-and-comfyui.md` & `references/ml-research-and-genai.md`) to check installed PyTorch/CUDA/Diffusers/ComfyUI (`comfy_api`) versions before building.
+- **Boundary**: For underlying unified-backbone math (Transfusion/MoT grad-balancing, Rectified Flow ODE→SDE **Flow-GRPO**, TeaCache/STA/USP/SVDQuant kernel speedups), load `algo-architecture-lab/references/multimodal-diffusion-flow.md`. Load [llm-diffusion-coupling.md](./references/llm-diffusion-coupling.md) here for **application-level orchestration**: Scene Plan JSON, Regional/ControlNet/LoRA routing, ComfyUI API/custom-node tensor contracts, and VLM critic-inpaint loops.
 
-## 2. Choose the Coupling Paradigm
-Load [llm-diffusion-coupling.md](./references/llm-diffusion-coupling.md) for concrete schemas and implementation patterns across two layers:
-1. **Architectural Coupling (Model/Research Level)**:
-   - MLLM hidden-state / cross-attention conditioning into DiT / Flow-Matching backbones.
-   - Regional / Layout-Grounded Attention (LLM predicts structured entity bboxes/masks + per-region attributes injected via attention masks or ControlNet/GLIGEN/InstanceDiffusion conditioning).
-   - Dynamic Router: LLM selects optimal LoRA stack, ControlNet preprocessors (Depth/Canny/OpenPose/Normal), and IP-Adapter weights based on task constraints.
-2. **Closed-Loop Agentic Visual Generation (System/ComfyUI Level)**:
-   - **Step 1 — Scene & Layout Plan (LLM)**: Output deterministic JSON specifying subject, pose, camera lens/angle, lighting direction, normalized spatial bboxes, style tokens, and explicit visual invariants.
-   - **Step 2 — Deterministic Generation**: Execute via ComfyUI API workflow JSON or PyTorch Diffusers with logged seed, sampler, scheduler, CFG/guidance, and VRAM profile (`bf16`/`fp8`/VAE tiling).
-   - **Step 3 — Visual Critic (VLM via `read_file`)**: Inspect actual rendered output against the scene plan (anatomy/hands/eyes, spatial alignment, text rendering, lighting coherence, prompt faithfulness) and localize defects with bounding regions.
-   - **Step 4 — Targeted Repair (Not Blind Re-Rolling)**: Fix localized defects via mask-based Inpaint / ControlNet-guided Img2Img / Upscale-Refine instead of blindly re-rolling seeds.
+## 2. Production Closed-Loop Orchestration
+1. **Plan (LLM)**: Emit deterministic **Scene Plan JSON** (camera, lighting, normalized entity bboxes, control locks, visual invariants) before invoking any sampler.
+2. **Route & Generate (ComfyUI / Diffusers)**:
+   - Use versioned **API-format ComfyUI JSON** templates or Diffusers Flow-Matching pipelines with explicit parameter injection (never fragile UI coordinates).
+   - Prevent >2-entity attribute bleeding via **Regional Prompting / Masked Cross-Attention** or explicit **OpenPose / Depth / Canny ControlNet + IP-Adapter** locks.
+   - Verify checkpoint contracts: `shift_factor` + `scaling_factor` on 16-ch VAEs, resolution-shifted timesteps, and `1× NFE` embedded guidance vs `2× NFE` CFG (see `algo-architecture-lab/references/multimodal-diffusion-flow.md`).
+3. **Critique (VLM via `read_file`)**: Inspect candidates in `2×2` contact sheets (`medium` during iteration; `high` for final material/OCR sign-off) on a fixed 5-axis `0–2` rubric, localizing defects `< 25%` area by bbox.
+4. **Targeted Repair (`<= 3` Loops)**: Fix localized defects via feathered-mask Inpaint (`denoise 0.45–0.70`) instead of blind seed re-rolling; cap loops at `<= 3` to prevent VAE deep-fry degradation.
 
-## 3. Quantitative & Reproducible Evaluation
-- Always compare model/workflow changes on a fixed **Seed × Prompt Grid** (`>= 4` diverse seeds per prompt).
-- Track alignment/quality metrics (VLM structured rubric score, CLIP/SigLIP/PickScore/ImageReward, OCR accuracy for text-in-image, identity cosine similarity for character consistency) alongside VRAM peak and wall-clock latency.
-- Circuit breaker: if `>= 4` prompt/seed tweaks fail to resolve a structural spatial or anatomy error, STOP prompt-tweaking—add explicit geometric conditioning (Pose/Depth/Layout mask) or switch backbone/LoRA.
+## 3. Quantitative Evaluation & Circuit Breaker
+- Evaluate every change on a fixed **Seed × Prompt Grid** (`>= 4` seeds/prompt); track VLM rubric, GenEval/DPG-Bench/SigLIP, OCR exact-match, ArcFace/ID cosine, peak VRAM, and latency—gate with `algo-architecture-lab/scripts/ablation_stats.py --paired`.
+- **4-Iteration Hard Stop**: If `>= 4` prompt/seed tweaks fail to fix a spatial or anatomy defect, STOP prompt-tweaking—add explicit geometric conditioning (Pose/Depth/Layout mask) or switch backbone/LoRA.
