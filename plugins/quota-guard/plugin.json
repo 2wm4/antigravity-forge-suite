@@ -1,11 +1,11 @@
 {
   "name": "quota-guard",
   "displayName": "Quota & Tool-Safety Hygiene Guard",
-  "version": "1.3.0",
-  "description": "Ultra-slim tool-call hygiene rules, zero-token critical quota & edit-loop circuit-breaker hooks, and single-profile telemetry/bloat audit skill for Antigravity.",
+  "version": "1.4.0",
+  "description": "Active-context & TTL cache-miss guard hooks, agy_hygiene.py profile/handoff/2x2-sheet CLI, and single-profile token/cache audit skill for Antigravity.",
   "suggestedPrompts": [
-    "Audit my current Antigravity account for large .db sessions, heavy plugins, and 429/sir_flash_lite spikes",
-    "Check why my current Antigravity profile is consuming quota quickly",
+    "Audit my current Antigravity account for active context bloat, cache TTL misses, and 429 bursts",
+    "Switch my plugin profile to 3d-headless and generate a compact HANDOFF_STATE.md",
     "Verify only one copy of quota-guard is active in my profile"
   ]
 }

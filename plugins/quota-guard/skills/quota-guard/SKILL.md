@@ -1,80 +1,29 @@
 ---
 name: quota-guard
 description: >-
-  Use this skill to keep Antigravity sessions quota-efficient (batched edits,
-  lean commands, context compaction) and to audit the current user profile for
-  oversized .db conversations, enabled plugin/rule bloat, duplicate
-  installations, sir_flash_lite triggers, 5-minute bursts, and HTTP 429 limits.
+  Keep Antigravity sessions quota-efficient (batched edits, <=300-line modules,
+  2x2 medium contact sheets, fresh-thread handoff at >=150K active tokens) and
+  manage plugin profiles, active-context hooks, and token/cache telemetry via
+  agy_hygiene.py and audit-quota.ps1.
 ---
 
-# Quota & Tool-Safety Hygiene (`quota-guard`)
+# Quota, Cache & Tool-Safety Hygiene (`quota-guard v1.4.0`)
 
-This skill helps reduce avoidable token replay and request multiplication without disabling or bypassing any built-in security check.
+Reduces avoidable token replay, >5m cache-TTL misses, and request bursts without disabling any built-in security check.
 
-Top practical causes of rapid quota consumption observed in local telemetry:
-1. **Oversized conversation `.db` files (`>= 20 MB`)**: long threads replay tens of thousands of tokens on every turn.
-2. **Always-on rule/plugin/MCP accumulation**: multiple enabled plugins with large `AGENTS.md` files and loose skills inject extra tokens on every turn.
-3. **Piecemeal `edit_file` loops & unnecessary extra `write_file` turns**: splitting a 1-step command into `write_file` + `run_command` adds an extra full-context turn plus pre-tool safety checks.
+## Workflow 1: Automated Profile, Handoff, Sheet & Audit CLI (`scripts/agy_hygiene.py`)
 
----
+Use `python "<plugin_dir>/scripts/agy_hygiene.py"`:
+- **`profile <status|3d-headless|3d-mcp|fullstack|research|re|all>`**: Atomically updates ONLY `plugins.<name>.enabled` in `~/.gemini/config/config.json` (UTF-8 no BOM, rolling backup in `.backups/`, preserves `installProvenance`/`swarm`/`sidecars`). Switch profiles ONLY between threads so an active thread's Prompt Cache is never invalidated.
+- **`handoff [--conv latest] [--workspace <path>] [--out HANDOFF_STATE.md]`**: Emits a `<=1.5 KB` milestone handoff + fresh-thread starter prompt so you can rotate out of a bloated `>=150K` thread cleanly to `0 MB`.
+- **`sheet <img1..4> -o <out.png> [--tile 768] [--labels ...] [--roi-pairs ...]`**: Stitches labeled `2x2` contact sheets or `4x` Ref-vs-Render ROI crop sheets with per-image SHA-256 deduplication (`8-12x` visual token reduction at `MediaResolution: "medium"`).
+- **`audit [--days 3] [--archive-stale-days 14] [--apply]`**: Live `transcript.jsonl` token/cache/TTL-miss dashboard + dry-run-by-default safe archival of unlocked stale `.db` files (`>14d`) to `_archived_sessions/`.
 
-## Workflow 1: Pre-Edit Batching Discipline
-
-Before making multi-line code changes across one or more files:
-1. Read only the relevant line ranges with `read_file`.
-2. Design the complete intended patch, then apply contiguous blocks with one cohesive `edit_file` per region, or `write_file` (`Overwrite: true`) for wholesale rewrites.
-3. Run verification tests once after completing the cohesive edit group.
-
-For detailed Before/After patterns, see [edit-batching-playbook.md](./references/edit-batching-playbook.md).
-
----
-
-## Workflow 2: Lean Command Discipline
-
-When running terminal commands via `run_command`:
-1. Use built-in file tools (`read_file`, `edit_file`, `write_file`) for reading/editing files instead of shell commands.
-2. Run clean single-purpose commands (`git status`, `rg -n`, `node`, `python`, `pytest`) directly—do **not** create an extra temporary script via `write_file` when a single clean command suffices.
-3. Write a script file first only when logic genuinely requires multi-line loops or complex parsing that would otherwise fail quoting or require multiple retries.
-4. Always write `.json` customization files as **UTF-8 without BOM** (`[System.Text.UTF8Encoding]::new($false)`).
-
-For concrete examples, see [command-hygiene.md](./references/command-hygiene.md).
-
----
-
-## Workflow 3: Critical Alert & Loop Circuit-Breaker Hook (`hooks.json`)
-
-The bundled `PreInvocation` + `PostToolUse` hook (`hooks/quota-check.js`) stays completely silent (`{}`) during normal usage and activates only on concrete critical thresholds:
-- **Zero-token UI warning cards** (`metadata.user_markdown`, `systemMessage: ""`, 30-min cooldown) when the active conversation `.db` reaches **>= 10 MB**, `language_server.log` recorded an **HTTP 429 / ResourceExhausted** within the last 15 minutes, the session loads **>= 6 high-resolution images**, or cumulative tool steps reach **>= 60** ($O(T^2)$ replay warning).
-- **Region & Error-Aware Circuit Breaker `systemMessage`** (separates real loops from legitimate forward fixes):
-  - **Strong Breaker**: Same numeric-stripped code block edited **>= 3 times** (constant-tweaking loop), same external DCC/engine error repeated **>= 3 times** (or opaque cold launches **>= 5 times**), or desktop CUA GUI actions **>= 8 times** in one turn.
-  - **Gentle Checkpoint**: Progressive edits across distinct regions of one file (**>= 6 times**) or distinct error/stage launches of one engine (**>= 8 times**) emit a mild batching checkpoint instead of a false-positive hard stop.
-
----
-
-## Workflow 4: Single-Profile Self-Audit (`audit-quota.ps1`)
-
-When the user asks why quota is draining fast, wants to inspect oversized `.db` sessions, check plugin/rule bloat, or verify there are no duplicate `quota-guard` installs:
-
-1. Run the bundled read-only audit script (defaults strictly to the current Windows user profile):
-   ```powershell
-   powershell -NoProfile -ExecutionPolicy Bypass -File ".\scripts\audit-quota.ps1"
-   ```
-   *(Use the absolute path to `scripts/audit-quota.ps1` from your installed plugin location.)*
-
-2. Optional flags:
-   - `-WorkspacePath "C:\path\to\project"`: also checks `<WorkspacePath>\.agents\*.json` for UTF-8 BOM and checks for project-level duplicate `quota-guard` installs.
-   - `-TopBursts 5`: prints top 5-minute LLM burst windows.
-   - `-DbWarnMB 20`: threshold for highlighting oversized conversation `.db` files (default `20` MB).
-
-3. Interpret output carefully:
-   - **Oversized `.db` files (`>= 20 MB`)**: suggest `/compact` or starting a new conversation.
-   - **Always-on rule/plugin count**: disabling unused heavy plugins/skills reduces per-turn baseline input tokens.
-   - **Duplicate check**: verifies only a single `quota-guard` copy is active for the current user.
-   - **`loadCodeAssist` + `fetchAvailableModels` (~10/hr)**: normal IDE quota cache metadata polls, not LLM inference.
-
----
+## Workflow 2: Active-Context & Circuit-Breaker Hook (`hooks/quota-check.js`)
+- **Cache-Safe Zero-Token UI Card (`invNum === 0`, max 1 merged card/turn, `systemMessage: ""`)**: Reads `transcript.jsonl` tail (`<5 ms`) to reset counters on `/compact` (`CHECKPOINT`), alerts once per monotonic tier at **`>=150K` / `>=250K` active tokens**, detects cold cache TTL drops (`cache_read=0 && input>=120K`), deduplicates HTTP 429 clusters (`3s` window), and caps raw `.db >= 30 MB` to a single informational notice.
+- **Stage-Aware Breakers (`invNum >= 1`)**: Strong stop on same code region `>=3x`, same DCC error `>=3x`, identical DCC stage `>=4x` with zero edits, or CUA `>=8x`; gentle split reminder on `>400`-line script writes (prevents `5m0s` SSE idle timeouts).
 
 ## References & Utilities
-- Edit batching patterns: [edit-batching-playbook.md](./references/edit-batching-playbook.md)
-- Shell command & BOM hygiene: [command-hygiene.md](./references/command-hygiene.md)
-- Single-profile telemetry & bloat auditor: [audit-quota.ps1](./scripts/audit-quota.ps1)
+- Automated hygiene CLI: [agy_hygiene.py](../../scripts/agy_hygiene.py)
+- Legacy single-profile PowerShell auditor: [audit-quota.ps1](./scripts/audit-quota.ps1)
+- Edit & shell hygiene playbooks: [edit-batching-playbook.md](./references/edit-batching-playbook.md), [command-hygiene.md](./references/command-hygiene.md)

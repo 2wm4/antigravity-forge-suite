@@ -1,6 +1,6 @@
-# Antigravity Forge Suite (`antigravity-forge-suite` v3.0.0)
+# Antigravity Forge Suite (`antigravity-forge-suite` v3.2.0)
 
-面向 **Google Antigravity（Gemini Neon / Carbon & Gemini Helium / Hydrogen）** 的团队级全领域工程增强插件套件：采用 **「3 个常驻精炼底座 + 4 个按需开关垂直插件」** 分层架构，兼顾全域深度与极低常驻 Token 消耗（仅 ~2.2k tokens/turn）。
+面向 **Google Antigravity（Gemini Neon / Carbon & Gemini Helium / Hydrogen）** 的团队级全领域工程增强插件套件：采用 **「3 个常驻精炼底座 + 4 个按需开关垂直插件」** 分层架构，兼顾全域深度与极低常驻 Token 消耗（仅 ~1.9k tokens/turn）。
 
 ---
 
@@ -9,9 +9,9 @@
 ### 一、3 个常驻核心底座（安装后默认启用）
 | 插件 | 仓库来源 | 核心能力 |
 | :--- | :--- | :--- |
-| **`codex-gemini-forge`** (`v3.0.0`) | [2wm4/codex-gemini-forge](https://github.com/2wm4/codex-gemini-forge) | **7 个正交模块化核心 Skill + 5 套零依赖验证/审计 CLI + `aaa-3d-art-lookdev v6.0` Universal Neuro-Symbolic 3D Engine**：`artist_hands/`（24 点 BVH 地标、`bisect_plane` 服装提取 + `LINEAR` Z 褶布料缝合、测地线雕刻/原生晶格、Smart Hybrid Hair、纯 NumPy JFA 16-bit `FaceSDF`/4 通道 `LightMap`/`GN_AnimeOutline`）+ `universal_l3/`（B-Spline SVF 微分同胚 + `Uni3DCerebellumNet`/`Uni3DCriticNet` + 3 级自动回退）、3D 图形与 DX12/Vulkan/UE5 RDG-VSM-Lumen-TSR/离线 EXR-AOV（含 `render_pipeline_audit.py`）、全域多物理耦合与 V&V（6 册 + `vv_audit.py`）、T1–T3 AI/RLVR/HPC 架构实验室（5 册 + `ablation_stats.py`）、多语言全栈/C++ FFI/桌面 IPC/OWASP 2025（5 册 + `fullstack-preflight.mjs`）、游戏开发、多文件重构 |
+| **`codex-gemini-forge`** (`v3.2.0`) | [2wm4/codex-gemini-forge](https://github.com/2wm4/codex-gemini-forge) | **7 个正交模块化核心 Skill + 零依赖验证/审计 CLI + `aaa-3d-art-lookdev v7.5 Phase A+B`（全仓 0 硬路径）**：新增便携 8GB 本地开源 `Hunyuan3D 2.1` 无头驱动 `providers/hy3d21_local.py`、`hard_surface_kit.py`（中模硬表面、`mirror_mesh_clean`、单次 Gamma 4K 校验、`compute_cage_vs_baked_parity`、信息隔离毒舌主美 4× ROI 盲审）+ `artist_hands/` + `universal_l3/`（4 视角背面防退化 + Candidate-0 锚点 + 3 级自动回退）、3D 图形与 DX12/Vulkan/UE5 RDG-VSM-Lumen-TSR/离线 EXR-AOV、全域多物理耦合与 V&V、T1–T3 AI/RLVR/HPC 架构实验室、多语言全栈/C++ FFI/桌面 IPC/OWASP 2025、游戏开发、多文件重构 |
 | **`doc-sniffer-guard`** (`v1.9.1`) | [2wm4/doc-sniffer-guard](https://github.com/2wm4/doc-sniffer-guard) | **双通道防过时守卫**：Fast Web Sniff（arXiv/HF/GitHub/SOTA 范式快查）+ Full Engineering Sniff（本地 Monorepo/SDK/3D 资产注册表与生成式 3D 后端探测 + 10 源云端查新 + 14 份 0-token 按需领域参考包，全量同步至 2026-12 实证基线） |
-| **`quota-guard`** (`v1.3.0`) | 本仓库 `plugins/quota-guard` | **零 Token 预警与防死循环硬熔断 Hook**：`.db >= 10 MB`/429 静默 UI 预警卡、同文件连改 `>= 4` 次 / 重型 DCC/引擎冷启 `>= 5` 次 / CUA 连续盲点 `>= 8` 次软熔断，附带本机配额体检脚本 `audit-quota.ps1` |
+| **`quota-guard`** (`v1.4.0`) | 本仓库 `plugins/quota-guard` | **零 Token 预警、活跃上下文/缓存 TTL 监控与防死循环硬熔断 Hook**：读取 `transcript.jsonl` 实时追踪 `/compact` 活跃上下文（`150K/250K`）与 `>5m` 缓存失效预警、`>400` 行脚本超时护栏、每轮最多 1 张合并缓存友好卡片、同文件连改 `>= 4` 次 / 重型 DCC 冷启 `>= 5` 次 / CUA 连续盲点 `>= 8` 次软熔断；内置 `scripts/agy_hygiene.py`（`profile 3d-headless` / `handoff` / `sheet` / `audit`）与 `audit-quota.ps1` |
 
 ### 二、4 个按需开关垂直扩展插件（默认 `disabled: true`，0 常驻 Token）
 需要时在 Antigravity 的 **Customizations → Plugins** 页面一键启用，用完一键关闭：

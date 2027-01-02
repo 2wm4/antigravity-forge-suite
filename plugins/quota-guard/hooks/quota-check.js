@@ -1,45 +1,52 @@
 #!/usr/bin/env node
 /**
- * quota-check.js (quota-guard v1.3.0)
+ * quota-check.js (quota-guard v1.4.0)
  *
- * Antigravity PreInvocation + PostToolUse deterministic local hook (zero external deps, ~15ms):
- *   1. PreInvocation (invocationNum === 0) — Zero-Token UI Warning Cards (metadata.user_markdown, 30-min cooldown):
- *      - Active conversation .db >= 10 MB (default tightened from 20 MB).
- *      - Recent HTTP 429 in language_server.log (last 15 min).
- *      - Session high-res image read_file count >= 6 (encourages medium + 2x2 contact sheets during iteration).
- *      - Session cumulative tool calls >= 60 (warns about O(T^2) replay & recommends fresh thread at next milestone).
+ * Antigravity PreInvocation + PostToolUse deterministic local hook (zero external deps, <5ms):
+ *   1. PreInvocation (invocationNum === 0) — Cache-Safe Zero-Token UI Card (max 1 merged card/turn):
+ *      - Reads tail 64 KB of transcript.jsonl to detect /compact CHECKPOINT resets & exact active context
+ *        tokens (input_tokens + cache_read_tokens) instead of stale un-vacuumed SQLite .db file size!
+ *      - Monotonic one-shot per bucket (no 30-min nag loops):
+ *          * Active context >= 150K (soft) / >= 250K (high — prevents 400K TTL expiry cliff)
+ *          * Cold cache TTL miss (cache_read === 0 && input_tokens >= 120K)
+ *          * Post-compact active high-res images >= 6 / 12 and active tool steps >= 60 / 120
+ *          * Deduplicated HTTP 429 clusters (3s window, year-rollover safe) in last 15 min
+ *          * Raw .db >= 30 MB reported AT MOST ONCE per conversation (informational only)
  *   2. PostToolUse (edit_file | write_file | run_command | read_file | call_mcp_tool):
- *      - Tracks numeric-stripped edit region fingerprints per file.
- *      - Tracks external DCC/engine cold launches + normalized error fingerprints.
- *      - Tracks desktop CUA GUI actions, high-res image reads, and cumulative session tool steps.
- *   3. PreInvocation (invocationNum >= 1) — Region & Error-Aware Soft Circuit Breakers:
- *      - Strong Breaker:
- *          * Same numeric-stripped code region edited >= 3 times (constant-tweaking loop)
- *          * Same external DCC/engine error fingerprint repeated >= 3 times (or opaque retries >= 5)
- *          * Desktop CUA GUI actions >= 8 in one turn
- *      - Gentle Checkpoint:
- *          * Distinct progressive regions on one file >= 6 edits
- *          * Distinct progressive error stages on one external DCC/engine >= 8 launches
- *
- * Strictly emits valid camelCase protojson matching Antigravity PreInvocationHookResult / PostToolUse contract.
+ *      - Tracks edit region fingerprints, edits-since-last-DCC, DCC stage signatures (cmd+flags),
+ *        error fingerprints (from payload.error), large >400-line script writes (5m0s SSE timeout guard),
+ *        high-res image reads, and active tool count.
+ *   3. PreInvocation (invocationNum >= 1) — Region & Stage-Aware Soft Circuit Breakers:
+ *      - Same numeric-stripped code region edited >= 3x -> Strong Breaker
+ *      - Distinct regions on same file >= 6x -> Gentle batch checkpoint
+ *      - Same DCC error >= 3x OR same DCC stage re-run >= 4x with 0 intervening edits -> Strong Breaker
+ *      - Progressive distinct DCC stages >= 8x -> Gentle consolidation checkpoint
+ *      - Desktop CUA GUI actions >= 8x in one turn -> Strong Breaker
+ *      - Monolithic script write (>400 lines) -> Gentle split reminder (prevents 5m0s SSE idle timeout)
  */
 
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
-const DB_WARN_MB = Number(process.env.QUOTA_GUARD_DB_WARN_MB || 10);
+const ACTIVE_CTX_SOFT = Number(process.env.QUOTA_GUARD_CTX_SOFT || 150000);
+const ACTIVE_CTX_HIGH = Number(process.env.QUOTA_GUARD_CTX_HIGH || 250000);
+const COLD_MISS_WARN = Number(process.env.QUOTA_GUARD_COLD_MISS || 120000);
+const DB_INFO_MB = Number(process.env.QUOTA_GUARD_DB_INFO_MB || 30);
 const HIGH_IMG_WARN = Number(process.env.QUOTA_GUARD_HIGH_IMG_WARN || 6);
 const STEP_WARN = Number(process.env.QUOTA_GUARD_STEP_WARN || 60);
+const LARGE_WRITE_LINES = Number(process.env.QUOTA_GUARD_LARGE_WRITE_LINES || 400);
+
 const SAME_REGION_LOOP_THRESHOLD = Number(process.env.QUOTA_GUARD_SAME_REGION_LOOP || 3);
 const PROGRESSIVE_FILE_THRESHOLD = Number(process.env.QUOTA_GUARD_FILE_LOOP || 6);
 const DCC_SAME_ERR_THRESHOLD = Number(process.env.QUOTA_GUARD_DCC_SAME_ERR || 3);
-const DCC_OPAQUE_LOOP_THRESHOLD = Number(process.env.QUOTA_GUARD_DCC_LOOP || 5);
+const DCC_NOEDIT_REPEAT_THRESHOLD = Number(process.env.QUOTA_GUARD_DCC_NOEDIT || 4);
 const DCC_PROGRESSIVE_THRESHOLD = Number(process.env.QUOTA_GUARD_DCC_PROGRESSIVE || 8);
 const CUA_LOOP_THRESHOLD = Number(process.env.QUOTA_GUARD_CUA_LOOP || 8);
-const UI_ALERT_COOLDOWN_MS = 30 * 60 * 1000; // 30 minutes
-const RECENT_429_WINDOW_MS = 15 * 60 * 1000; // 15 minutes
+
+const RECENT_429_WINDOW_MS = 15 * 60 * 1000;
 const LOG_TAIL_BYTES = 64 * 1024;
+const TRANSCRIPT_TAIL_BYTES = 64 * 1024;
 
 const HEAVY_DCC_RE = /\b(blender(?:\.exe)?|UnrealEditor(?:-Cmd)?(?:\.exe)?|UE4Editor(?:-Cmd)?(?:\.exe)?|DAZStudio\d*(?:\.exe)?|3dsmax(?:batch)?(?:\.exe)?|maya(?:batch)?(?:\.exe)?|hython(?:\.exe)?|houdini(?:\.exe)?|godot(?:_console)?(?:\.exe)?|Unity(?:\.exe)?|foamRun|simpleFoam|interFoam)\b/i;
 const CUA_ACT_RE = /\b(win_cua_tool\.py\s+(?:click|double_click|right_click|type|hotkey|drag)|pyautogui\.(?:click|moveTo|write|hotkey)|SendInput)\b/i;
@@ -52,6 +59,29 @@ function fnv1aHex(str) {
     h = Math.imul(h, 0x01000193) >>> 0;
   }
   return h.toString(16).padStart(8, '0');
+}
+
+function safeStat(p) {
+  try {
+    return fs.statSync(p);
+  } catch {
+    return null;
+  }
+}
+
+function readTailText(filePath, maxBytes) {
+  const st = safeStat(filePath);
+  if (!st || !st.isFile() || st.size === 0) return { text: '', size: 0 };
+  try {
+    const readLen = Math.min(st.size, maxBytes);
+    const fd = fs.openSync(filePath, 'r');
+    const buf = Buffer.alloc(readLen);
+    fs.readSync(fd, buf, 0, readLen, st.size - readLen);
+    fs.closeSync(fd);
+    return { text: buf.toString('utf8'), size: st.size };
+  } catch {
+    return { text: '', size: st.size };
+  }
 }
 
 function normalizeCodeRegion(text) {
@@ -82,61 +112,26 @@ function extractEditRegionSig(name, args) {
   return `e:${fnv1aHex(parts.sort().join('||'))}`;
 }
 
-function extractCommandErrorFingerprint(payload) {
-  const candidates = [
-    payload.toolResponse,
-    payload.result,
-    payload.output,
-    payload.error,
-    payload.toolCall && payload.toolCall.output,
-  ];
-  let blob = '';
-  for (const c of candidates) {
-    if (!c) continue;
-    if (typeof c === 'string') blob += '\n' + c;
-    else if (typeof c === 'object') {
-      try {
-        blob += '\n' + JSON.stringify(c);
-      } catch {
-        // ignore
-      }
-    }
-  }
-  if (!blob.trim()) return null;
-  const tail = blob.slice(-8192);
-
-  const errPatterns = [
-    /(?:TypeError|AttributeError|SyntaxError|RuntimeError|ValueError|KeyError|IndexError|NameError|ImportError|RecursionError|AssertionError|ZeroDivisionError):[^\r\n]{0,160}/i,
-    /maximum recursion depth exceeded[^\r\n]{0,120}/i,
-    /Failed to compile Material[^\r\n]{0,160}/i,
-    /Fatal error[^\r\n]{0,160}/i,
-    /LogPython:\s*Error:[^\r\n]{0,160}/i,
-    /ERROR:[^\r\n]{0,160}/,
-  ];
-  for (const re of errPatterns) {
-    const m = tail.match(re);
-    if (m) {
-      const cleaned = m[0]
-        .replace(/0x[0-9a-fA-F]+/g, '#')
-        .replace(/\bline\s+\d+\b/gi, 'line #')
-        .replace(/\d{2}:\d{2}:\d{2}(?:\.\d+)?/g, 'TS')
-        .replace(/\s+/g, ' ')
-        .trim();
-      return `err:${fnv1aHex(cleaned)}`;
-    }
-  }
-  if (/Command exited with code 0\b|"exitCode":\s*0\b/i.test(tail)) {
-    return 'ok:0';
-  }
-  return null;
+function extractDccStageSig(cmd) {
+  const scripts = (cmd.match(/[A-Za-z0-9_.-]+\.(?:py|ps1|bat|sh|blend|uproject)/gi) || []).slice(-2);
+  const flags = (cmd.match(/--[a-zA-Z0-9_-]+(?:=[^\s"']+|\s+[a-zA-Z0-9_.-]+)?/g) || []).slice(0, 4);
+  const sig = [...scripts, ...flags].join('|').toLowerCase().trim();
+  return sig ? `stage:${fnv1aHex(sig)}` : `stage:${fnv1aHex(normalizeCodeRegion(cmd.slice(0, 300)))}`;
 }
 
-function safeStat(p) {
-  try {
-    return fs.statSync(p);
-  } catch {
-    return null;
-  }
+function extractErrorFingerprint(payload) {
+  const rawErr = payload.error || (payload.toolCall && payload.toolCall.error);
+  if (!rawErr) return null;
+  const txt = typeof rawErr === 'string' ? rawErr : JSON.stringify(rawErr);
+  if (!txt || !txt.trim()) return null;
+  const cleaned = txt
+    .slice(-1024)
+    .replace(/0x[0-9a-fA-F]+/g, '#')
+    .replace(/\bline\s+\d+\b/gi, 'line #')
+    .replace(/\d{2}:\d{2}:\d{2}(?:\.\d+)?/g, 'TS')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return `err:${fnv1aHex(cleaned)}`;
 }
 
 function getStatePath(payload) {
@@ -147,7 +142,7 @@ function getStatePath(payload) {
       fs.mkdirSync(scratch, { recursive: true });
       return path.join(scratch, '.quota_loop_state.json');
     } catch {
-      // Fall through to tmpdir
+      // fall through
     }
   }
   const convId = (payload.conversationId || 'default').replace(/[^a-zA-Z0-9_-]/g, '_');
@@ -160,21 +155,28 @@ function loadState(statePath) {
     const obj = JSON.parse(raw);
     if (obj && typeof obj === 'object') return obj;
   } catch {
-    // Fresh state
+    // fresh state
   }
   return {
+    version: '1.4.0',
     lastUpdatedMs: 0,
-    lastUiAlertMs: {},
-    lastEditedFile: '',
-    consecutiveFileCount: 0,
-    sessionToolCount: 0,
-    sessionHighImgCount: 0,
-    sessionTotalImgCount: 0,
+    lastCheckpointStep: -1,
+    activeToolCount: 0,
+    activeHighImgCount: 0,
+    activeTotalImgCount: 0,
+    activeAlerted: {},
+    dbNotifiedOnce: false,
+    lastColdMissStep: -1,
+    last429AlertTs: 0,
+    editsSinceLastDcc: 0,
+    lastDccStage: {},
+    consecutiveSameStageNoEdit: {},
     turnFileCounts: {},
     turnFileRegions: {},
     turnDccCounts: {},
     turnDccErrors: {},
-    turnDccDistinctErrors: {},
+    turnDccDistinctStages: {},
+    turnLargeWrites: [],
     turnCuaCount: 0,
     turnAlerted: {},
     displayNames: {},
@@ -183,11 +185,70 @@ function loadState(statePath) {
 
 function saveState(statePath, state) {
   try {
+    state.version = '1.4.0';
     state.lastUpdatedMs = Date.now();
     fs.writeFileSync(statePath, JSON.stringify(state), 'utf8');
   } catch {
-    // Fail open
+    // fail open
   }
+}
+
+function resolveTranscriptPath(payload) {
+  if (payload.transcriptPath && typeof payload.transcriptPath === 'string' && safeStat(payload.transcriptPath)) {
+    return payload.transcriptPath;
+  }
+  const artDir = payload.artifactDirectoryPath;
+  if (artDir && typeof artDir === 'string') {
+    const p = path.join(artDir, '.system_generated', 'logs', 'transcript.jsonl');
+    if (safeStat(p)) return p;
+  }
+  if (payload.conversationId) {
+    const home = os.homedir();
+    const p = path.join(home, '.gemini', 'antigravity', 'brain', payload.conversationId, '.system_generated', 'logs', 'transcript.jsonl');
+    if (safeStat(p)) return p;
+  }
+  return null;
+}
+
+function inspectTranscriptTail(payload) {
+  const res = {
+    latestCheckpointStep: -1,
+    latestCtxTokens: 0,
+    latestInputTokens: 0,
+    latestCacheReadTokens: 0,
+    latestPlannerStep: -1,
+  };
+  const tp = resolveTranscriptPath(payload);
+  if (!tp) return res;
+  const { text } = readTailText(tp, TRANSCRIPT_TAIL_BYTES);
+  if (!text) return res;
+  const lines = text.split(/\r?\n/);
+  for (let i = 1; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (!line || line[0] !== '{') continue;
+    let obj;
+    try {
+      obj = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    const step = Number(obj.step ?? obj.step_idx ?? obj.index ?? -1);
+    const typ = String(obj.type || '');
+    if (typ === 'CHECKPOINT' || typ === 'CORTEX_STEP_TYPE_CHECKPOINT') {
+      if (step >= 0 && step > res.latestCheckpointStep) {
+        res.latestCheckpointStep = step;
+      }
+    }
+    const inp = Number(obj.input_tokens ?? obj.inputTokens ?? obj.usage?.input_tokens ?? 0);
+    const cr = Number(obj.cache_read_tokens ?? obj.cacheReadTokens ?? obj.usage?.cache_read_tokens ?? 0);
+    if (inp > 0 || cr > 0) {
+      res.latestInputTokens = inp;
+      res.latestCacheReadTokens = cr;
+      res.latestCtxTokens = inp + cr;
+      res.latestPlannerStep = step;
+    }
+  }
+  return res;
 }
 
 function findConversationDbSizeMB(conversationId) {
@@ -200,14 +261,12 @@ function findConversationDbSizeMB(conversationId) {
   ];
   for (const fp of candidates) {
     const st = safeStat(fp);
-    if (st && st.isFile()) {
-      return st.size / (1024 * 1024);
-    }
+    if (st && st.isFile()) return st.size / (1024 * 1024);
   }
   return 0;
 }
 
-function countRecent429InLog() {
+function countRecent429ClustersInLog() {
   const home = os.homedir();
   const candidates = process.platform === 'win32'
     ? [path.join(home, 'AppData', 'Roaming', 'Antigravity', 'logs', 'language_server.log')]
@@ -219,37 +278,43 @@ function countRecent429InLog() {
   const now = new Date();
   const year = now.getFullYear();
   const nowMs = now.getTime();
-  let recentCount = 0;
+  const hitTimestamps = [];
 
   for (const logPath of candidates) {
     const st = safeStat(logPath);
     if (!st || !st.isFile() || st.size === 0) continue;
     if (nowMs - st.mtimeMs > RECENT_429_WINDOW_MS + 60000) continue;
-    try {
-      const readLen = Math.min(st.size, LOG_TAIL_BYTES);
-      const fd = fs.openSync(logPath, 'r');
-      const buf = Buffer.alloc(readLen);
-      fs.readSync(fd, buf, 0, readLen, st.size - readLen);
-      fs.closeSync(fd);
-      const lines = buf.toString('utf8').split(/\r?\n/);
-      for (const line of lines) {
-        if (!/HTTP\s+429|ResourceExhausted.*429|status[:=]\s*429/i.test(line)) continue;
-        const m = line.match(/[IWEF](\d{2})(\d{2})\s+(\d{2}):(\d{2}):(\d{2})/);
-        if (m) {
-          const dt = new Date(year, Number(m[1]) - 1, Number(m[2]), Number(m[3]), Number(m[4]), Number(m[5]));
-          const diff = nowMs - dt.getTime();
-          if (diff >= -60000 && diff <= RECENT_429_WINDOW_MS) {
-            recentCount++;
-          }
-        } else {
-          recentCount++;
+    const { text } = readTailText(logPath, LOG_TAIL_BYTES);
+    if (!text) continue;
+    for (const line of text.split(/\r?\n/)) {
+      if (!/HTTP\s+429|ResourceExhausted.*429|status[:=]\s*429/i.test(line)) continue;
+      const m = line.match(/[IWEF](\d{2})(\d{2})\s+(\d{2}):(\d{2}):(\d{2})/);
+      if (m) {
+        const dt = new Date(year, Number(m[1]) - 1, Number(m[2]), Number(m[3]), Number(m[4]), Number(m[5]));
+        // Dec 31 -> Jan 1 year rollover guard
+        if (dt.getTime() - nowMs > 24 * 3600 * 1000) {
+          dt.setFullYear(year - 1);
         }
+        const diff = nowMs - dt.getTime();
+        if (diff >= -60000 && diff <= RECENT_429_WINDOW_MS) {
+          hitTimestamps.push(dt.getTime());
+        }
+      } else {
+        hitTimestamps.push(nowMs);
       }
-    } catch {
-      // Ignore read errors
     }
   }
-  return recentCount;
+  if (hitTimestamps.length === 0) return { clusters: 0, latestTs: 0 };
+  hitTimestamps.sort((a, b) => a - b);
+  let clusters = 1;
+  let last = hitTimestamps[0];
+  for (let i = 1; i < hitTimestamps.length; i++) {
+    if (hitTimestamps[i] - last > 3000) {
+      clusters++;
+    }
+    last = hitTimestamps[i];
+  }
+  return { clusters, latestTs: hitTimestamps[hitTimestamps.length - 1] };
 }
 
 function handlePostToolUse(payload, state, statePath) {
@@ -257,28 +322,23 @@ function handlePostToolUse(payload, state, statePath) {
   const name = String(tc.name || '').toLowerCase();
   const args = (tc.args && typeof tc.args === 'object') ? tc.args : {};
 
-  state.sessionToolCount = (state.sessionToolCount || 0) + 1;
+  state.activeToolCount = (state.activeToolCount || 0) + 1;
 
   if (name === 'read_file') {
     const rawPath = String(args.Path || args.path || '');
     if (IMG_EXT_RE.test(rawPath)) {
-      state.sessionTotalImgCount = (state.sessionTotalImgCount || 0) + 1;
+      state.activeTotalImgCount = (state.activeTotalImgCount || 0) + 1;
       const imgOpts = args.ImageOptions || args.imageOptions || {};
       const res = String(imgOpts.MediaResolution || imgOpts.mediaResolution || 'high').toLowerCase();
       if (res === 'high') {
-        state.sessionHighImgCount = (state.sessionHighImgCount || 0) + 1;
+        state.activeHighImgCount = (state.activeHighImgCount || 0) + 1;
       }
     }
   } else if (name === 'edit_file' || name === 'write_file') {
     const rawPath = args.Path || args.path || args.TargetFile || '';
     if (rawPath && typeof rawPath === 'string') {
       const norm = path.normalize(rawPath).toLowerCase();
-      if (state.lastEditedFile === norm) {
-        state.consecutiveFileCount = (state.consecutiveFileCount || 0) + 1;
-      } else {
-        state.lastEditedFile = norm;
-        state.consecutiveFileCount = 1;
-      }
+      state.editsSinceLastDcc = (state.editsSinceLastDcc || 0) + 1;
       state.turnFileCounts = state.turnFileCounts || {};
       state.turnFileCounts[norm] = (state.turnFileCounts[norm] || 0) + 1;
 
@@ -289,6 +349,15 @@ function handlePostToolUse(payload, state, statePath) {
 
       state.displayNames = state.displayNames || {};
       state.displayNames[norm] = path.basename(rawPath);
+
+      if (name === 'write_file') {
+        const content = String(args.Content || args.content || '');
+        const lineCount = content ? content.split(/\r?\n/).length : 0;
+        if (lineCount > LARGE_WRITE_LINES && /\.(?:py|js|ts|cpp|cs|hlsl|glsl|ps1)$/i.test(rawPath)) {
+          state.turnLargeWrites = state.turnLargeWrites || [];
+          state.turnLargeWrites.push({ file: path.basename(rawPath), lines: lineCount });
+        }
+      }
     }
   } else if (name === 'run_command') {
     const cmd = String(args.CommandLine || args.commandLine || '');
@@ -298,21 +367,27 @@ function handlePostToolUse(payload, state, statePath) {
       state.turnDccCounts = state.turnDccCounts || {};
       state.turnDccCounts[binKey] = (state.turnDccCounts[binKey] || 0) + 1;
 
-      const errFp = extractCommandErrorFingerprint(payload);
-      if (errFp && errFp.startsWith('err:')) {
+      const stageSig = extractDccStageSig(cmd);
+      state.turnDccDistinctStages = state.turnDccDistinctStages || {};
+      const stages = state.turnDccDistinctStages[binKey] || [];
+      if (!stages.includes(stageSig)) stages.push(stageSig);
+      state.turnDccDistinctStages[binKey] = stages;
+
+      state.lastDccStage = state.lastDccStage || {};
+      state.consecutiveSameStageNoEdit = state.consecutiveSameStageNoEdit || {};
+      if (state.lastDccStage[binKey] === stageSig && (state.editsSinceLastDcc || 0) === 0) {
+        state.consecutiveSameStageNoEdit[binKey] = (state.consecutiveSameStageNoEdit[binKey] || 1) + 1;
+      } else {
+        state.lastDccStage[binKey] = stageSig;
+        state.consecutiveSameStageNoEdit[binKey] = 1;
+      }
+      state.editsSinceLastDcc = 0;
+
+      const errFp = extractErrorFingerprint(payload);
+      if (errFp) {
         state.turnDccErrors = state.turnDccErrors || {};
         state.turnDccErrors[binKey] = state.turnDccErrors[binKey] || {};
         state.turnDccErrors[binKey][errFp] = (state.turnDccErrors[binKey][errFp] || 0) + 1;
-
-        state.turnDccDistinctErrors = state.turnDccDistinctErrors || {};
-        const arr = state.turnDccDistinctErrors[binKey] || [];
-        if (!arr.includes(errFp)) arr.push(errFp);
-        state.turnDccDistinctErrors[binKey] = arr;
-      } else if (errFp === 'ok:0') {
-        state.turnDccDistinctErrors = state.turnDccDistinctErrors || {};
-        const arr = state.turnDccDistinctErrors[binKey] || [];
-        arr.push(`ok:${state.turnDccCounts[binKey]}`);
-        state.turnDccDistinctErrors[binKey] = arr;
       }
     }
     if (CUA_ACT_RE.test(cmd)) {
@@ -326,168 +401,197 @@ function handlePostToolUse(payload, state, statePath) {
 
 function handlePreInvocation(payload, state, statePath) {
   const invNum = Number(payload.invocationNum || 0);
-  const nowMs = Date.now();
   const injectSteps = [];
 
-  state.lastUiAlertMs = state.lastUiAlertMs || {};
+  state.activeAlerted = state.activeAlerted || {};
   state.turnFileCounts = state.turnFileCounts || {};
   state.turnFileRegions = state.turnFileRegions || {};
   state.turnDccCounts = state.turnDccCounts || {};
   state.turnDccErrors = state.turnDccErrors || {};
-  state.turnDccDistinctErrors = state.turnDccDistinctErrors || {};
+  state.turnDccDistinctStages = state.turnDccDistinctStages || {};
+  state.turnLargeWrites = state.turnLargeWrites || [];
   state.turnAlerted = state.turnAlerted || {};
   state.displayNames = state.displayNames || {};
 
   if (invNum === 0) {
+    // Reset per-turn trackers
     state.turnFileCounts = {};
     state.turnFileRegions = {};
     state.turnDccCounts = {};
     state.turnDccErrors = {};
-    state.turnDccDistinctErrors = {};
+    state.turnDccDistinctStages = {};
+    state.turnLargeWrites = [];
     state.turnCuaCount = 0;
     state.turnAlerted = {};
-    if (nowMs - (state.lastUpdatedMs || 0) > 2 * 60 * 60 * 1000) {
-      state.lastEditedFile = '';
-      state.consecutiveFileCount = 0;
+    state.editsSinceLastDcc = 0;
+    state.lastDccStage = {};
+    state.consecutiveSameStageNoEdit = {};
+
+    // Read real active token & CHECKPOINT state from transcript.jsonl tail
+    const tr = inspectTranscriptTail(payload);
+    if (tr.latestCheckpointStep >= 0 && tr.latestCheckpointStep > (state.lastCheckpointStep ?? -1)) {
+      state.lastCheckpointStep = tr.latestCheckpointStep;
+      state.activeToolCount = 0;
+      state.activeHighImgCount = 0;
+      state.activeTotalImgCount = 0;
+      state.activeAlerted = {};
     }
 
-    // 1. Zero-token UI warning if active .db >= DB_WARN_MB (default 10 MB)
-    const dbMB = findConversationDbSizeMB(payload.conversationId);
-    const dbBucket = dbMB >= DB_WARN_MB ? Math.floor(dbMB / 10) * 10 : 0;
-    if (dbMB >= DB_WARN_MB) {
-      const lastDbAlert = state.lastUiAlertMs[`db_${dbBucket}`] || 0;
-      if (nowMs - lastDbAlert > UI_ALERT_COOLDOWN_MS) {
-        state.lastUiAlertMs[`db_${dbBucket}`] = nowMs;
-        injectSteps.push({
-          systemMessage: {
-            systemMessage: '',
-            metadata: {
-              user_markdown: `> **Quota Guard**: Active conversation \`.db\` is **${dbMB.toFixed(1)} MB** (threshold: ${DB_WARN_MB} MB). Consider running \`/compact\` or opening a fresh thread at the next milestone (and avoid mid-thread model switching) to preserve Prompt Cache.`,
-            },
-          },
-        });
-      }
+    const bullets = [];
+
+    // 1. Real Active Context Threshold (monotonic one-shot per tier)
+    if (tr.latestCtxTokens >= ACTIVE_CTX_HIGH && !state.activeAlerted.ctx_high) {
+      state.activeAlerted.ctx_high = true;
+      state.activeAlerted.ctx_soft = true;
+      bullets.push(`Active context reached **${Math.round(tr.latestCtxTokens / 1000)}K tokens** (high tier). Run \`agy_hygiene.py handoff\` or \`/compact\` now to prevent a costly >5m TTL cache-miss cliff.`);
+    } else if (tr.latestCtxTokens >= ACTIVE_CTX_SOFT && !state.activeAlerted.ctx_soft) {
+      state.activeAlerted.ctx_soft = true;
+      bullets.push(`Active context is **${Math.round(tr.latestCtxTokens / 1000)}K tokens** (soft tier). Plan a \`/compact\` or fresh thread handoff before your next long render or >5m pause.`);
     }
 
-    // 2. Zero-token UI warning if recent HTTP 429 detected in language_server.log
-    const recent429 = countRecent429InLog();
-    if (recent429 > 0) {
-      const last429Alert = state.lastUiAlertMs.http429 || 0;
-      if (nowMs - last429Alert > UI_ALERT_COOLDOWN_MS) {
-        state.lastUiAlertMs.http429 = nowMs;
-        injectSteps.push({
-          systemMessage: {
-            systemMessage: '',
-            metadata: {
-              user_markdown: `> **Quota Guard**: Detected **${recent429} HTTP 429** rate-limit event(s) in \`language_server.log\` within the last 15 minutes. Prefer batched scripts and lean single-purpose tool calls.`,
-            },
-          },
-        });
-      }
+    // 2. Cold Cache TTL Miss Detector (one-shot per planner step)
+    if (
+      tr.latestCacheReadTokens === 0 &&
+      tr.latestInputTokens >= COLD_MISS_WARN &&
+      tr.latestPlannerStep !== state.lastColdMissStep
+    ) {
+      state.lastColdMissStep = tr.latestPlannerStep;
+      bullets.push(`Detected cold cache re-prefill (**${Math.round(tr.latestInputTokens / 1000)}K uncached tokens**). Keep long renders <=90s or run \`agy_hygiene.py handoff\` before >5m breaks.`);
     }
 
-    // 3. Zero-token UI warning if session accumulated >= HIGH_IMG_WARN high-res image reads
-    const highImgs = state.sessionHighImgCount || 0;
+    // 3. Post-Compact Active High-Res Image Budget (monotonic one-shot per bucket)
+    const highImgs = state.activeHighImgCount || 0;
     if (highImgs >= HIGH_IMG_WARN) {
-      const imgBucket = Math.floor(highImgs / HIGH_IMG_WARN) * HIGH_IMG_WARN;
-      const lastImgAlert = state.lastUiAlertMs[`img_${imgBucket}`] || 0;
-      if (nowMs - lastImgAlert > UI_ALERT_COOLDOWN_MS) {
-        state.lastUiAlertMs[`img_${imgBucket}`] = nowMs;
-        injectSteps.push({
-          systemMessage: {
-            systemMessage: '',
-            metadata: {
-              user_markdown: `> **Quota Guard**: This session has loaded **${highImgs} high-resolution images** (${state.sessionTotalImgCount || highImgs} total). Use \`MediaResolution: "medium"\` + \`2x2\` contact sheets during iteration and reserve \`"high"\` for P2 material parity & final sign-off.`,
-            },
-          },
-        });
+      const bucket = Math.floor(highImgs / HIGH_IMG_WARN) * HIGH_IMG_WARN;
+      if (!state.activeAlerted[`img_${bucket}`]) {
+        state.activeAlerted[`img_${bucket}`] = true;
+        bullets.push(`Loaded **${highImgs} high-res images** since last checkpoint. Stitch 4 views with \`agy_hygiene.py sheet\` and read at \`MediaResolution: "medium"\` (8-12x visual savings).`);
       }
     }
 
-    // 4. Zero-token UI warning if session reached >= STEP_WARN cumulative tool calls (O(T^2) replay guard)
-    const steps = state.sessionToolCount || 0;
+    // 4. Post-Compact Active Tool Steps (monotonic one-shot per bucket)
+    const steps = state.activeToolCount || 0;
     if (steps >= STEP_WARN) {
-      const stepBucket = Math.floor(steps / STEP_WARN) * STEP_WARN;
-      const lastStepAlert = state.lastUiAlertMs[`steps_${stepBucket}`] || 0;
-      if (nowMs - lastStepAlert > UI_ALERT_COOLDOWN_MS) {
-        state.lastUiAlertMs[`steps_${stepBucket}`] = nowMs;
-        injectSteps.push({
-          systemMessage: {
-            systemMessage: '',
-            metadata: {
-              user_markdown: `> **Quota Guard**: This session has accumulated **${steps} tool calls**. Long serial loops amplify $O(T^2)$ replay and uncached thinking tokens—prefer consolidated scripts returning concise JSON summaries and start a fresh thread for the next milestone.`,
-            },
-          },
-        });
+      const bucket = Math.floor(steps / STEP_WARN) * STEP_WARN;
+      if (!state.activeAlerted[`steps_${bucket}`]) {
+        state.activeAlerted[`steps_${bucket}`] = true;
+        bullets.push(`Accumulated **${steps} tool steps** since last checkpoint. Batch remaining checks into 1 script and hand off to a fresh thread at the next milestone.`);
       }
+    }
+
+    // 5. Deduplicated Recent HTTP 429 Clusters (fires only when new 429 cluster appears)
+    const r429 = countRecent429ClustersInLog();
+    if (r429.clusters > 0 && r429.latestTs > (state.last429AlertTs || 0)) {
+      state.last429AlertTs = r429.latestTs;
+      bullets.push(`Detected **${r429.clusters} HTTP 429 burst(s)** in last 15 min. Keep concurrent Neon subagents <=2 and avoid rapid parallel loops.`);
+    }
+
+    // 6. One-time informational note if raw .db >= DB_INFO_MB (never repeats)
+    if (!state.dbNotifiedOnce) {
+      const dbMB = findConversationDbSizeMB(payload.conversationId);
+      if (dbMB >= DB_INFO_MB) {
+        state.dbNotifiedOnce = true;
+        bullets.push(`History file \`.db\` is **${dbMB.toFixed(1)} MB** (SQLite retains pre-compact blobs). Use \`agy_hygiene.py handoff\` when starting your next milestone.`);
+      }
+    }
+
+    // Merge into AT MOST 1 cache-safe UI card per turn (systemMessage: "")
+    if (bullets.length > 0) {
+      const body = bullets.length === 1
+        ? `> **Quota Guard v1.4**: ${bullets[0]}`
+        : `> **Quota Guard v1.4**:\n${bullets.map((b) => `> - ${b}`).join('\n')}`;
+      injectSteps.push({
+        systemMessage: {
+          systemMessage: '',
+          metadata: { user_markdown: body },
+        },
+      });
     }
   } else {
-    // A. File Edit Circuit Breaker (Region-Aware)
+    // Mid-turn soft/strong circuit breakers
     for (const [normPath, turnCount] of Object.entries(state.turnFileCounts)) {
       const fname = state.displayNames[normPath] || path.basename(normPath);
       const regionMap = state.turnFileRegions[normPath] || {};
       const maxSameRegion = Math.max(0, ...Object.values(regionMap));
 
-      const prevRegionNotified = state.turnAlerted[`file_region:${normPath}`] || 0;
-      if (maxSameRegion >= SAME_REGION_LOOP_THRESHOLD && maxSameRegion >= prevRegionNotified + SAME_REGION_LOOP_THRESHOLD) {
+      const prevRegion = state.turnAlerted[`file_region:${normPath}`] || 0;
+      if (maxSameRegion >= SAME_REGION_LOOP_THRESHOLD && maxSameRegion >= prevRegion + SAME_REGION_LOOP_THRESHOLD) {
         state.turnAlerted[`file_region:${normPath}`] = maxSameRegion;
         injectSteps.push({
           systemMessage: {
-            systemMessage: `[quota-guard Circuit Breaker] The same code block in '${fname}' has been edited ${maxSameRegion} times consecutively (numeric-stripped match). STOP tweaking local constants: derive the first-order root cause mathematically/structurally and switch paradigm or escalate.`,
+            systemMessage: `[quota-guard Circuit Breaker] Same code block in '${fname}' edited ${maxSameRegion}x consecutively. STOP tweaking constants: derive first-order root cause and switch approach.`,
           },
         });
         continue;
       }
 
-      const prevProgNotified = state.turnAlerted[`file_prog:${normPath}`] || 0;
-      if (turnCount >= PROGRESSIVE_FILE_THRESHOLD && turnCount >= prevProgNotified + PROGRESSIVE_FILE_THRESHOLD) {
+      const prevProg = state.turnAlerted[`file_prog:${normPath}`] || 0;
+      if (turnCount >= PROGRESSIVE_FILE_THRESHOLD && turnCount >= prevProg + PROGRESSIVE_FILE_THRESHOLD) {
         state.turnAlerted[`file_prog:${normPath}`] = turnCount;
-        const distinctRegions = Object.keys(regionMap).length;
         injectSteps.push({
           systemMessage: {
-            systemMessage: `[quota-guard Checkpoint] '${fname}' has received ${turnCount} edits across ${distinctRegions} distinct regions this turn. If each edit resolved a distinct verified error, batch remaining fixes into one cohesive edit pass; if stuck on one defect, stop and change approach.`,
+            systemMessage: `[quota-guard Checkpoint] '${fname}' edited ${turnCount}x across ${Object.keys(regionMap).length} regions this turn. Batch remaining edits into one cohesive pass.`,
           },
         });
       }
     }
 
-    // B. External DCC/Engine Launch Circuit Breaker (Error-Fingerprint Aware)
     for (const [binKey, dccCount] of Object.entries(state.turnDccCounts)) {
       const errMap = state.turnDccErrors[binKey] || {};
       const maxSameErr = Math.max(0, ...Object.values(errMap));
-      const distinctStages = (state.turnDccDistinctErrors[binKey] || []).length;
+      const sameStageNoEdit = (state.consecutiveSameStageNoEdit && state.consecutiveSameStageNoEdit[binKey]) || 0;
+      const distinctStages = (state.turnDccDistinctStages[binKey] || []).length;
 
       const prevSameErr = state.turnAlerted[`dcc_same_err:${binKey}`] || 0;
       if (maxSameErr >= DCC_SAME_ERR_THRESHOLD && maxSameErr >= prevSameErr + DCC_SAME_ERR_THRESHOLD) {
         state.turnAlerted[`dcc_same_err:${binKey}`] = maxSameErr;
         injectSteps.push({
           systemMessage: {
-            systemMessage: `[quota-guard Circuit Breaker] External software '${binKey}' hit the SAME error ${maxSameErr} times in this turn. STOP blind retries: diagnose the exact API/engine root cause or switch paradigm.`,
+            systemMessage: `[quota-guard Circuit Breaker] '${binKey}' hit the SAME error ${maxSameErr}x. STOP blind retries and diagnose the exact root cause.`,
           },
         });
         continue;
       }
 
-      const isProgressing = distinctStages >= 2 && maxSameErr < DCC_SAME_ERR_THRESHOLD;
-      const threshold = isProgressing ? DCC_PROGRESSIVE_THRESHOLD : DCC_OPAQUE_LOOP_THRESHOLD;
-      const prevDcc = state.turnAlerted[`dcc:${binKey}`] || 0;
-      if (dccCount >= threshold && dccCount >= prevDcc + threshold) {
-        state.turnAlerted[`dcc:${binKey}`] = dccCount;
-        const msg = isProgressing
-          ? `[quota-guard Checkpoint] '${binKey}' has been launched ${dccCount} times across ${distinctStages} distinct stages this turn. Prefer consolidating remaining stages or switching to incremental/live MCP verification to save wall-clock time.`
-          : `[quota-guard Circuit Breaker] External software '${binKey}' has been cold-launched ${dccCount} times in this turn without distinguishable stage progress. STOP blind retry loops: inspect exact error/visual outputs or switch paradigm.`;
-        injectSteps.push({ systemMessage: { systemMessage: msg } });
+      const prevNoEdit = state.turnAlerted[`dcc_noedit:${binKey}`] || 0;
+      if (sameStageNoEdit >= DCC_NOEDIT_REPEAT_THRESHOLD && sameStageNoEdit >= prevNoEdit + DCC_NOEDIT_REPEAT_THRESHOLD) {
+        state.turnAlerted[`dcc_noedit:${binKey}`] = sameStageNoEdit;
+        injectSteps.push({
+          systemMessage: {
+            systemMessage: `[quota-guard Circuit Breaker] '${binKey}' re-ran the identical stage ${sameStageNoEdit}x with zero intervening file edits. Inspect output or change strategy.`,
+          },
+        });
+        continue;
+      }
+
+      const prevProg = state.turnAlerted[`dcc_prog:${binKey}`] || 0;
+      if (dccCount >= DCC_PROGRESSIVE_THRESHOLD && dccCount >= prevProg + DCC_PROGRESSIVE_THRESHOLD) {
+        state.turnAlerted[`dcc_prog:${binKey}`] = dccCount;
+        injectSteps.push({
+          systemMessage: {
+            systemMessage: `[quota-guard Checkpoint] '${binKey}' launched ${dccCount}x across ${distinctStages} stages this turn. Consolidate remaining stages into one runner script.`,
+          },
+        });
       }
     }
 
-    // C. Desktop CUA GUI Action Loop Breaker
+    if (state.turnLargeWrites.length > 0 && !state.turnAlerted['large_write']) {
+      state.turnAlerted['large_write'] = state.turnLargeWrites.length;
+      const lw = state.turnLargeWrites[state.turnLargeWrites.length - 1];
+      injectSteps.push({
+        systemMessage: {
+          systemMessage: `[quota-guard Timeout Guard] '${lw.file}' was written with ${lw.lines} lines (>${LARGE_WRITE_LINES}). Split future complex scripts into <=300-line modules to prevent 5m0s SSE stream timeouts.`,
+        },
+      });
+    }
+
     const cuaCount = state.turnCuaCount || 0;
     const prevCua = state.turnAlerted['cua:actions'] || 0;
     if (cuaCount >= CUA_LOOP_THRESHOLD && cuaCount >= prevCua + CUA_LOOP_THRESHOLD) {
       state.turnAlerted['cua:actions'] = cuaCount;
       injectSteps.push({
         systemMessage: {
-          systemMessage: `[quota-guard Circuit Breaker] ${cuaCount} desktop GUI input actions executed in this turn. Pause and re-verify window focus, DPI scaling, and UIA tree / screenshot state (or switch to a CLI/API path) before continuing.`,
+          systemMessage: `[quota-guard Circuit Breaker] ${cuaCount} desktop GUI actions this turn. Re-verify focus/DPI or switch to a CLI/API path.`,
         },
       });
     }
